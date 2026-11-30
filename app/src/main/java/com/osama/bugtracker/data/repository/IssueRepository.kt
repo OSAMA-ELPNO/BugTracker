@@ -300,8 +300,8 @@ class IssueRepository private constructor(
         dao.updateIssue(marking)
 
         val result = sendUpdate(remoteId, marking)
-        when {
-            result.isSuccess -> {
+        when (result) {
+            is UpdateResult.Success -> {
                 dao.updateIssue(
                     marking.copy(
                         syncState = SyncState.SYNCED,
@@ -310,7 +310,10 @@ class IssueRepository private constructor(
                     )
                 )
             }
-            else -> {
+            is UpdateResult.Missing -> {
+                recoverOrRecreateAfterMissing(marking, errors)
+            }
+            is UpdateResult.Failure -> {
                 dao.updateIssue(
                     marking.copy(
                         syncState = SyncState.PENDING_UPDATE,
@@ -319,6 +322,81 @@ class IssueRepository private constructor(
                     )
                 )
                 errors.add(result.error ?: "Sync failed for '${issue.title}'.")
+            }
+        }
+    }
+
+    /**
+     * Recovers an issue whose remote record disappeared between the last sync and a PUT.
+     *
+     * The local clientIssueId is never regenerated. A matching remote object is preferred;
+     * recreation via POST happens only after a complete lookup found no match.
+     */
+    private suspend fun recoverOrRecreateAfterMissing(
+        issue: IssueEntity,
+        errors: MutableList<String>
+    ) {
+        val recovered = recoverRemoteIdByClientIssueId(issue.clientIssueId)
+        if (recovered.found) {
+            dao.updateIssue(
+                issue.copy(
+                    remoteId = recovered.remoteId,
+                    syncState = SyncState.SYNCED,
+                    syncAttempts = 0,
+                    lastSyncError = null,
+                    remoteCreateMayHaveSucceeded = false
+                )
+            )
+            return
+        }
+        if (!recovered.lookupComplete) {
+            // The public list may be incomplete: no blind recreate.
+            dao.updateIssue(
+                issue.copy(
+                    syncState = SyncState.PENDING_UPDATE,
+                    syncAttempts = MAX_ATTEMPTS_PER_ISSUE,
+                    lastSyncError = "Remote record missing and lookup incomplete."
+                )
+            )
+            errors.add("Remote record missing for '${issue.title}' and lookup could not be completed.")
+            return
+        }
+
+        // Complete lookup found no matching record: recreate using the same clientIssueId.
+        val creation = sendCreate(issue.copy(remoteCreateMayHaveSucceeded = true))
+        when (creation) {
+            is CreateResult.Success -> {
+                dao.updateIssue(
+                    issue.copy(
+                        remoteId = creation.remoteId,
+                        syncState = SyncState.SYNCED,
+                        syncAttempts = 0,
+                        lastSyncError = null,
+                        remoteCreateMayHaveSucceeded = false
+                    )
+                )
+            }
+            is CreateResult.Uncertain -> {
+                dao.updateIssue(
+                    issue.copy(
+                        syncState = SyncState.PENDING_UPDATE,
+                        syncAttempts = issue.syncAttempts + 1,
+                        lastSyncError = creation.error,
+                        remoteCreateMayHaveSucceeded = true
+                    )
+                )
+                errors.add(creation.error ?: "Recreation outcome is uncertain for '${issue.title}'.")
+            }
+            is CreateResult.Failure -> {
+                dao.updateIssue(
+                    issue.copy(
+                        syncState = SyncState.PENDING_UPDATE,
+                        syncAttempts = issue.syncAttempts + 1,
+                        lastSyncError = creation.error,
+                        remoteCreateMayHaveSucceeded = true
+                    )
+                )
+                errors.add(creation.error ?: "Recreation failed for '${issue.title}'.")
             }
         }
     }
@@ -421,11 +499,16 @@ class IssueRepository private constructor(
             val response = api.updateObject(remoteId, body)
             if (response.isSuccessful) {
                 UpdateResult.Success
+            } else if (response.code() == 404 || response.code() == 410) {
+                UpdateResult.Missing
             } else {
                 UpdateResult.Failure(mapHttpError(response))
             }
         } catch (e: HttpException) {
-            UpdateResult.Failure(mapHttpError(e.response()))
+            when (e.code()) {
+                404, 410 -> UpdateResult.Missing
+                else -> UpdateResult.Failure(mapHttpError(e.response()))
+            }
         } catch (e: Exception) {
             UpdateResult.Failure(e.message ?: "Network failure while updating issue.")
         }
@@ -582,6 +665,10 @@ class IssueRepository private constructor(
             override val error: String? = null
             override val isSuccess: Boolean = true
         }
+        object Missing : UpdateResult() {
+            override val error: String? = null
+            override val isSuccess: Boolean = false
+        }
         data class Failure(override val error: String?) : UpdateResult() {
             override val isSuccess: Boolean = false
         }
@@ -624,6 +711,9 @@ class IssueRepository private constructor(
     }
 
     companion object {
+        /** Maximum automatic attempts allowed for a single issue. */
+        const val MAX_ATTEMPTS_PER_ISSUE = 5
+
         @Volatile
         private var INSTANCE: IssueRepository? = null
 
