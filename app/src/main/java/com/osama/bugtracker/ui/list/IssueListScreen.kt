@@ -60,6 +60,7 @@ import com.osama.bugtracker.ui.components.EmptyState
 import com.osama.bugtracker.ui.components.PriorityChip
 import com.osama.bugtracker.ui.components.StatusChip
 import com.osama.bugtracker.ui.components.SyncBadge
+import com.osama.bugtracker.ui.components.SyncStatusBar
 import com.osama.bugtracker.ui.theme.BugTrackerColors as C
 import com.osama.bugtracker.ui.theme.BugTrackerType as T
 import kotlinx.coroutines.launch
@@ -120,6 +121,14 @@ fun IssueListScreen(
                 }
             )
 
+            SyncStatusBar(
+                isOnline = uiState.isOnline,
+                pendingCount = uiState.pendingCount,
+                failedCount = uiState.failedCount,
+                isSyncing = uiState.isSyncing,
+                onRetry = { viewModel.retryFailed() }
+            )
+
             OutlinedTextField(
                 value = uiState.query,
                 onValueChange = { viewModel.setQuery(it) },
@@ -175,7 +184,8 @@ fun IssueListScreen(
                         ) { issue ->
                             IssueListItem(
                                 issue = issue,
-                                onClick = { navController.navigate("detail/${issue.id}") }
+                                onClick = { navController.navigate("detail/${issue.id}") },
+                                onRetry = { viewModel.retryFailed() }
                             )
                         }
                     }
@@ -191,7 +201,8 @@ fun IssueListScreen(
 @Composable
 private fun IssueListItem(
     issue: IssueEntity,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onRetry: () -> Unit
 ) {
     val dateFormat = java.text.SimpleDateFormat(DateFormat, java.util.Locale.ENGLISH)
     val created = dateFormat.format(java.util.Date(issue.createdAt))
@@ -237,6 +248,16 @@ private fun IssueListItem(
                     hasError = issue.lastSyncError != null &&
                         issue.syncState != com.osama.bugtracker.data.local.SyncState.SYNCED
                 )
+            }
+            if (issue.lastSyncError != null &&
+                issue.syncState != com.osama.bugtracker.data.local.SyncState.SYNCED
+            ) {
+                androidx.compose.material3.TextButton(
+                    onClick = onRetry,
+                    modifier = Modifier.padding(top = 4.dp)
+                ) {
+                    Text(text = stringResource(R.string.retry_action), style = T.BodySmall)
+                }
             }
         }
     }

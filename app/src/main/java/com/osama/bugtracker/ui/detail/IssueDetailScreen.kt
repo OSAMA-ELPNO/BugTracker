@@ -139,7 +139,11 @@ fun IssueDetailScreen(
             }
             if (issue.lastSyncError != null) {
                 DetailRow(label = stringResource(R.string.detail_last_error)) {
-                    Text(text = issue.lastSyncError, style = T.BodySmall, color = C.SyncFailed)
+                    Text(
+                        text = stringResource(R.string.detail_sync_error_friendly),
+                        style = T.BodySmall,
+                        color = C.SyncFailed
+                    )
                 }
             }
 

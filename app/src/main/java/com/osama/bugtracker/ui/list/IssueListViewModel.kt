@@ -65,6 +65,26 @@ class IssueListViewModel(
     private val eventChannel = Channel<ListEvent>(Channel.BUFFERED)
     val events = eventChannel.receiveAsFlow()
 
+    private var wasSyncing = false
+
+    init {
+        viewModelScope.launch {
+            scheduler.observeWork().collect { workInfos ->
+                val running = workInfos.any { it.state.isRunning() }
+                if (wasSyncing && !running) {
+                    val failed = workInfos.any { it.state == androidx.work.WorkInfo.State.FAILED }
+                    eventChannel.send(
+                        ListEvent.Message(
+                            if (failed) com.osama.bugtracker.R.string.message_sync_failed
+                            else com.osama.bugtracker.R.string.message_sync_complete
+                        )
+                    )
+                }
+                wasSyncing = running
+            }
+        }
+    }
+
     private val visibleIssuesFlow = combine(
         repository.observeIssues(), queryFlow, filterFlow
     ) { issues, query, filterName ->

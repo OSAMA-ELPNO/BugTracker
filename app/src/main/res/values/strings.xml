@@ -47,6 +47,7 @@
     <string name="detail_sync_status">Sync status</string>
     <string name="detail_last_error">Last sync error</string>
     <string name="detail_no_error">No errors</string>
+    <string name="detail_sync_error_friendly">This issue could not be synchronized. Use Retry on the issue list.</string>
     <string name="action_edit">Edit</string>
     <string name="action_delete">Delete</string>
     <string name="action_change_status">Change status</string>
@@ -83,6 +84,19 @@
     <string name="message_save_failed">Could not save the issue. Please try again.</string>
     <string name="message_sync_failed">Sync failed. Please try again.</string>
     <string name="message_sync_complete">Sync complete.</string>
+
+    <!-- Sync status bar -->
+    <string name="status_offline">You\'re offline. Changes are saved locally.</string>
+    <string name="status_all_synced">All changes synced</string>
+    <string name="status_pending_count">%1$d pending</string>
+    <string name="status_failed_count">%1$d failed - tap to retry</string>
+    <string name="retry_action">Retry</string>
+
+    <!-- Friendly error categories -->
+    <string name="error_transient">Connection problem. We will try again automatically.</string>
+    <string name="error_permanent">The server rejected this change. Edit the issue and try again.</string>
+    <string name="error_uncertain">The result is uncertain. We will check before trying again.</string>
+    <string name="error_lookup_incomplete">We cannot confirm the remote state right now.</string>
 
     <!-- Sync -->
     <string name="sync_started">Synchronizing issues...</string>
