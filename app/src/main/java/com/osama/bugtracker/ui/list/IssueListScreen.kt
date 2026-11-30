@@ -100,7 +100,10 @@ fun IssueListScreen(
                 onClick = { navController.navigate("editor") },
                 containerColor = C.AccentWarmAmber
             ) {
-                Icon(imageVector = Icons.Filled.Add, contentDescription = null)
+                Icon(
+                    imageVector = Icons.Filled.Add,
+                    contentDescription = stringResource(R.string.fab_new_issue)
+                )
             }
         },
         floatingActionButtonPosition = androidx.compose.material3.FabPosition.End

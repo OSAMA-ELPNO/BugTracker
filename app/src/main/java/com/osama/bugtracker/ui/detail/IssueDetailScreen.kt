@@ -151,14 +151,6 @@ fun IssueDetailScreen(
                 Text(text = stringResource(R.string.action_delete))
             }
 
-            uiState.syncMessage?.let { message ->
-                Text(
-                    text = message,
-                    modifier = Modifier.padding(start = 16.dp, top = 8.dp),
-                    style = T.BodySmall,
-                    color = if (message.startsWith("Synchronization failed")) C.SyncFailed else C.SyncSynced
-                )
-            }
         }
     }
 

@@ -20,7 +20,6 @@
     <string name="empty_state_message">You have not created any issue reports. Tap the plus button to create your first issue.</string>
     <string name="empty_state_action">New Issue</string>
     <string name="fab_new_issue">New issue</string>
-    <string name="pull_to_refresh">Pull to refresh</string>
     <string name="sync_status_synced">Synced</string>
     <string name="sync_status_pending">Pending</string>
     <string name="sync_status_failed">Failed</string>
@@ -46,7 +45,6 @@
     <string name="detail_updated">Last updated</string>
     <string name="detail_sync_status">Sync status</string>
     <string name="detail_last_error">Last sync error</string>
-    <string name="detail_no_error">No errors</string>
     <string name="detail_sync_error_friendly">This issue could not be synchronized. Use Retry on the issue list.</string>
     <string name="action_edit">Edit</string>
     <string name="action_delete">Delete</string>
@@ -70,10 +68,6 @@
     <string name="button_save">Save</string>
     <string name="button_cancel">Cancel</string>
 
-    <!-- Validation -->
-    <string name="validation_title_required">Title is required</string>
-    <string name="validation_title_too_long">Title must be 100 characters or fewer</string>
-
     <!-- Unsaved changes -->
     <string name="discard_title">Discard changes?</string>
     <string name="discard_message">Your unsaved changes will be lost. Discard them?</string>
@@ -82,8 +76,6 @@
     <!-- User feedback -->
     <string name="message_saved_offline">Saved offline. Your changes will sync when you are back online.</string>
     <string name="message_save_failed">Could not save the issue. Please try again.</string>
-    <string name="message_sync_failed">Sync failed. Please try again.</string>
-    <string name="message_sync_complete">Sync complete.</string>
 
     <!-- Sync status bar -->
     <string name="status_offline">You\'re offline. Changes are saved locally.</string>
@@ -99,8 +91,7 @@
     <string name="error_lookup_incomplete">We cannot confirm the remote state right now.</string>
 
     <!-- Sync -->
-    <string name="sync_started">Synchronizing issues...</string>
+    <string name="sync_started">Synchronizing issues…</string>
     <string name="sync_completed">Synchronization completed.</string>
     <string name="sync_failed">Synchronization failed: %s</string>
-    <string name="error_network_unavailable">Network is unavailable. Changes are saved locally and will sync when connectivity returns.</string>
 </resources>

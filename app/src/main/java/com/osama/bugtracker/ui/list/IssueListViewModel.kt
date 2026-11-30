@@ -17,7 +17,6 @@ import com.osama.bugtracker.data.local.IssueStatus
 import com.osama.bugtracker.data.repository.IssueRepository
 import com.osama.bugtracker.sync.NetworkMonitor
 import com.osama.bugtracker.sync.SyncScheduler
-import com.osama.bugtracker.sync.SyncWorker
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -75,8 +74,8 @@ class IssueListViewModel(
                     val failed = workInfos.any { it.state == androidx.work.WorkInfo.State.FAILED }
                     eventChannel.send(
                         ListEvent.Message(
-                            if (failed) com.osama.bugtracker.R.string.message_sync_failed
-                            else com.osama.bugtracker.R.string.message_sync_complete
+                            if (failed) com.osama.bugtracker.R.string.sync_failed
+                            else com.osama.bugtracker.R.string.sync_completed
                         )
                     )
                 }
@@ -154,11 +153,17 @@ class IssueListViewModel(
     /** Requests a real manual pull through WorkManager. */
     fun sync() {
         scheduler.requestSync(forcePull = true)
+        viewModelScope.launch {
+            eventChannel.send(ListEvent.Message(com.osama.bugtracker.R.string.sync_started))
+        }
     }
 
     /** Resets failed issues and enqueues an explicit retry. */
     fun retryFailed() {
         scheduler.retryNow()
+        viewModelScope.launch {
+            eventChannel.send(ListEvent.Message(com.osama.bugtracker.R.string.sync_started))
+        }
     }
 
     private fun androidx.work.WorkInfo.State.isRunning() =

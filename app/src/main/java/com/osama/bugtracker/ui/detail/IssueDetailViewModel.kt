@@ -13,7 +13,6 @@ import androidx.lifecycle.viewModelScope
 import com.osama.bugtracker.data.local.IssueEntity
 import com.osama.bugtracker.data.local.IssueStatus
 import com.osama.bugtracker.data.repository.IssueRepository
-import com.osama.bugtracker.data.repository.SyncResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,8 +23,7 @@ import kotlinx.coroutines.launch
  */
 data class IssueDetailUiState(
     val issue: IssueEntity? = null,
-    val issueMissing: Boolean = false,
-    val syncMessage: String? = null
+    val issueMissing: Boolean = false
 )
 
 /**
@@ -60,15 +58,5 @@ class IssueDetailViewModel(private val repository: IssueRepository) : ViewModel(
 
     fun changeStatus(status: IssueStatus) = viewModelScope.launch {
         repository.changeStatus(issueId, status)
-    }
-
-    fun sync() = viewModelScope.launch {
-        val result = repository.sync()
-        _uiState.value = _uiState.value.copy(
-            syncMessage = when (result) {
-                is SyncResult.Success -> "Synchronization completed."
-                is SyncResult.Failed -> "Synchronization failed: ${result.message}"
-            }
-        )
     }
 }

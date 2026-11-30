@@ -4,65 +4,171 @@ Author: Osama Anwar Mohsen
 
 Assignment Activity Unit 3
 
-A native Android application for creating, editing, and tracking software issues. The app is
-offline-first: all issue data is stored locally with Room and synchronized with a real remote
-backend using Retrofit when connectivity is available.
+## Overview
 
-## Features
-
-- Offline-first issue management using Room.
-- Real remote CRUD using Retrofit and the public educational API at `https://api.restful-api.dev/`.
-- Repository pattern as the single source of truth.
-- Sync metadata with stable client-generated UUIDs and best-effort duplicate recovery for uncertain POST outcomes.
-- Jetpack Compose UI with Material 3, light and dark color schemes, and a deep teal / warm amber visual identity.
-- Issue list with search, status filtering, pull-to-refresh, and an empty state.
-- Issue detail with edit, delete confirmation, and status changes.
-- Reusable issue editor for create and edit with inline validation.
-- About dialog showing the actual application version and author information.
+Bug Tracker is a native Android application for creating, editing, and tracking software issues.
+It is offline-first: Room is the single source of truth, and a real Retrofit backend handles remote
+CRUD. WorkManager performs reliable background synchronization, and Jetpack Compose provides a
+polished Material 3 interface with a deep teal, warm amber, and slate identity.
 
 ## Technology stack
 
 - Kotlin, Jetpack Compose, Material 3, Navigation Compose.
-- Room with KSP, Retrofit with kotlinx.serialization, OkHttp, Kotlin Coroutines and Flow.
-- ViewModel with StateFlow, `collectAsStateWithLifecycle()`, and a simple `ViewModelProvider.Factory`.
-- Gradle version catalog, minSdk 26, targetSdk 36, Java 17 compatibility.
+- Room with KSP, Retrofit with kotlinx.serialization, OkHttp, kotlinx.serialization JSON.
+- Kotlin Coroutines, Flow, ViewModel, StateFlow, `collectAsStateWithLifecycle()`.
+- WorkManager with `CoroutineWorker`, constraints, and exponential backoff.
+- ConnectivityManager callback for real network state.
+- SavedStateHandle with `CreationExtras` for lifecycle-safe form state.
+- Gradle version catalog, minSdk 26, targetSdk 36, Java 17.
 
-## Backend and public API limitations
+## Features mapped to the assignment questions
 
-The remote backend is the public `https://api.restful-api.dev/` object store. A workspace key
-(`bugtracker-unit3-osama-anwar-mohsen`) is used only as an application-level filtering identifier.
-It is NOT authentication, authorization, or protection from other API users. Workspace records
-are not private.
+### Question 1 - Local and remote data operations
 
-Observed behavior: `POST /objects` returns a server-generated string `id`; `GET /objects/{id}`,
-`PUT /objects/{id}`, and `DELETE /objects/{id}` work as expected. The shared `data` object may be
-null or have arbitrary fields, so all remote parsing is defensive and objects outside the
-workspace are ignored.
+- Room entity `issues` with a unique `clientIssueId` index and full sync metadata.
+- Reactive DAO queries for visible issues and single issues.
+- Offline-first CRUD: every change is written to Room before any remote request.
+- Retrofit service for `POST`, `GET`, `PUT`, and `DELETE` on the public object API.
+- Defensive JSON parsing: null, missing, and malformed `data` fields are handled safely;
+  objects outside the workspace are ignored.
 
-The public API documents 50 daily requests for its public endpoints. The app avoids unnecessary
-polling and only performs a remote lookup when recovering an uncertain POST outcome, rather than
-before every create.
+### Question 2 - In-progress submissions and failed synchronization
 
-The shared `GET /objects` list may not represent the entire remote workspace and may contain other
-users' objects. Because reliable complete-workspace lookup is not guaranteed:
+- SavedStateHandle stores editor form values, editor mode, issue id, and a stable draft UUID.
+- WorkManager defers work until a network is connected, survives process death, and retries
+  transient failures with exponential backoff.
+- Per-issue attempt limit with manual retry for permanently failed records.
+- Real connectivity monitoring and a sync status bar with actual pending and failed counts.
 
-- Duplicate recovery is best-effort only and is not absolute server-side uniqueness.
-- Missing records in one list response are never treated as confirmed remote deletions.
-- Uncertain POSTs are kept pending until existence can be determined safely; no blind repeated POST is issued.
-- The public API has no backend-enforced unique constraint or idempotency key for the workspace field.
+### Question 3 - Git version control
 
-## Building
+- Feature branches, descriptive Conventional Commits, merge commits with `--no-ff`, a real hotfix
+  branch, three release tags, and GitHub publishing.
 
-Open the project in Android Studio, or from a terminal with a configured Android SDK:
+## Package structure
 
 ```text
-./gradlew assembleDebug
+com.osama.bugtracker/
+├── BugTrackerApp.kt
+├── MainActivity.kt
+├── data/
+│   ├── local/       IssueEntity, IssueDao, AppDatabase
+│   ├── remote/      ApiConfig, IssueDto, IssueApi, RetrofitProvider
+│   └── repository/  IssueRepository
+├── sync/            SyncWorker, SyncScheduler, NetworkMonitor
+└── ui/
+    ├── theme/       Color, Type, Theme
+    ├── components/  PriorityChip, StatusChip, SyncBadge, EmptyState,
+    │                AboutDialog, SyncStatusBar
+    ├── navigation/  AppNavigation
+    ├── list/        IssueListScreen, IssueListViewModel
+    ├── detail/      IssueDetailScreen, IssueDetailViewModel
+    └── editor/      IssueEditorScreen, IssueEditorViewModel
 ```
 
-The debug APK is generated at `app/build/outputs/apk/debug/app-debug.apk`.
+## Architecture
+
+```text
+UI
+ |
+ViewModel
+ |
+IssueRepository
+ /             \
+Room           Retrofit
+                 |
+             Remote API
+
+WorkManager handles background synchronization.
+```
+
+## Offline-first behavior
+
+All issue operations are persisted locally before network access. A new issue receives a stable
+`clientIssueId` once and keeps it for its entire lifetime. Pending changes remain visible with a
+sync badge, and local pending edits are never overwritten by remote pull data.
+
+## Synchronization workflow
+
+1. A local write persists to Room and requests WorkManager synchronization.
+2. `SyncWorker` runs only with a connected network and processes eligible pending issues.
+3. Creates, updates, and deletes are pushed independently; one failure does not block others.
+4. A remote pull may be requested for refresh.
+5. Results are written back to Room; UI flows reflect the real state.
+
+## Duplicate recovery limitations
+
+Before the first POST the `remoteCreateMayHaveSucceeded` marker is persisted. If the outcome is
+uncertain, the app searches the workspace by `clientIssueId` before retrying. If the lookup cannot
+be completed, no blind POST is issued. The public API is shared and does not enforce a unique
+`clientIssueId`, so absolute server-side uniqueness is not guaranteed. A missing record in one list
+response is never treated as a confirmed remote deletion.
+
+## Automatic retry rules
+
+- Transient errors (IOException, timeouts, HTTP 408, 429, 5xx) keep the issue pending, increment
+  `syncAttempts`, and return `Result.retry()` with exponential backoff from 15 seconds.
+- Other HTTP 4xx errors are permanent: the issue stays pending, attempts are set to the maximum,
+  and no automatic retry is attempted.
+- HTTP 404 or 410 on DELETE is treated as a completed remote deletion and the local record is
+  removed. On PUT, a lookup recovers or recreates the record.
+- Each issue has at most five automatic attempts.
+
+## Manual retry behavior
+
+The Retry action resets `syncAttempts` and error metadata for failed issues only, then enqueues a
+one-time WorkManager request with `ExistingWorkPolicy.REPLACE`. Issue data, `clientIssueId`, and
+`remoteId` are preserved.
+
+## Lifecycle state preservation
+
+Editor form values and list query/filter live in SavedStateHandle. A draft UUID is generated once
+and reused across recreation and repeated save attempts. The list preserves scroll position. These
+mechanisms cover rotation, activity recreation, and supported system-initiated recreation; they do
+not promise restoration after force stop, clear data, or uninstall.
+
+## Error handling
+
+Failures are classified into transient, permanent, uncertain, and incomplete-lookup categories and
+mapped to short friendly messages. Stack traces, raw JSON, and internal server details are never
+displayed.
+
+## Backend limitation and public-data warning
+
+Backend: `https://api.restful-api.dev/`. The workspace key
+`bugtracker-unit3-osama-anwar-mohsen` is only an application-level filter. It is NOT authentication
+or authorization, and workspace records are NOT private. The public API allows 50 daily requests,
+so polling is avoided and periodic sync runs every 12 hours.
 
 ## Git workflow
 
-Development used feature branches (`feature/room-database`, `feature/retrofit-remote`,
-`feature/issue-repository`, `feature/issue-ui`) merged into `main` with merge commits. The stable
-release is tagged `v1.0`.
+Branches: `main`, `feature/room-database`, `feature/retrofit-remote`,
+`feature/issue-repository`, `feature/issue-ui`, `hotfix/remote-404-stuck-sync`,
+`feature/sync-retry`, `feature/lifecycle-state`, `feature/ui-polish-and-errors`,
+`release/v1.2`.
+
+Release tags: `v1.0`, `v1.1`, `v1.2`.
+
+## Build and run
+
+Open in Android Studio, or run:
+
+```text
+./gradlew assembleDebug
+./gradlew lintDebug
+```
+
+The APK is at `app/build/outputs/apk/debug/app-debug.apk`.
+
+## Essential Git commands
+
+```text
+git status
+git log --oneline --graph --all --decorate
+git branch -a
+git tag -n
+git remote -v
+git push -u origin main
+git push origin --all
+git push origin --tags
+```
