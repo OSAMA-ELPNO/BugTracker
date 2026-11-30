@@ -15,12 +15,14 @@ import com.osama.bugtracker.data.local.IssueEntity
 import com.osama.bugtracker.data.local.IssuePriority
 import com.osama.bugtracker.data.local.IssueStatus
 import com.osama.bugtracker.data.repository.IssueRepository
+import com.osama.bugtracker.data.repository.PullOutcome
 import com.osama.bugtracker.sync.NetworkMonitor
 import com.osama.bugtracker.sync.SyncScheduler
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -35,7 +37,9 @@ data class IssueListUiState(
     val pendingCount: Int = 0,
     val failedCount: Int = 0,
     val isOnline: Boolean = true,
-    val isSyncing: Boolean = false
+    val isSyncing: Boolean = false,
+    val isSyncQueued: Boolean = false,
+    val pullFailed: Boolean = false
 )
 
 /**
@@ -64,22 +68,27 @@ class IssueListViewModel(
     private val eventChannel = Channel<ListEvent>(Channel.BUFFERED)
     val events = eventChannel.receiveAsFlow()
 
-    private var wasSyncing = false
+    private var wasRunning = false
 
     init {
         viewModelScope.launch {
             scheduler.observeWork().collect { workInfos ->
-                val running = workInfos.any { it.state.isRunning() }
-                if (wasSyncing && !running) {
-                    val failed = workInfos.any { it.state == androidx.work.WorkInfo.State.FAILED }
+                val running = workInfos.any {
+                    it.state == androidx.work.WorkInfo.State.RUNNING
+                }
+                if (wasRunning && !running) {
+                    val pending = repository.observePendingCount().first()
+                    val failed = repository.observeFailedCount().first()
+                    val pullOk = repository.observePullOutcome().first() == PullOutcome.SUCCESS
+                    val complete = pending == 0 && failed == 0 && pullOk
                     eventChannel.send(
                         ListEvent.Message(
-                            if (failed) com.osama.bugtracker.R.string.sync_failed
-                            else com.osama.bugtracker.R.string.sync_completed
+                            if (complete) com.osama.bugtracker.R.string.sync_completed
+                            else com.osama.bugtracker.R.string.sync_failed
                         )
                     )
                 }
-                wasSyncing = running
+                wasRunning = running
             }
         }
     }
@@ -101,9 +110,20 @@ class IssueListViewModel(
         repository.observePendingCount(),
         repository.observeFailedCount(),
         networkMonitor.isOnline,
-        scheduler.observeWork()
-    ) { pending, failed, online, workInfos ->
-        SyncStatus(pending, failed, online, workInfos.any { it.state.isRunning() })
+        scheduler.observeWork(),
+        repository.observePullOutcome()
+    ) { pending, failed, online, workInfos, pull ->
+        SyncStatus(
+            pending = pending,
+            failed = failed,
+            online = online,
+            syncing = workInfos.any { it.state == androidx.work.WorkInfo.State.RUNNING },
+            queued = workInfos.any {
+                it.state == androidx.work.WorkInfo.State.ENQUEUED ||
+                    it.state == androidx.work.WorkInfo.State.BLOCKED
+            },
+            pullFailed = pull != PullOutcome.SUCCESS
+        )
     }
 
     val uiState: StateFlow<IssueListUiState> = combine(
@@ -116,7 +136,9 @@ class IssueListViewModel(
             pendingCount = status.pending,
             failedCount = status.failed,
             isOnline = status.online,
-            isSyncing = status.syncing
+            isSyncing = status.syncing,
+            isSyncQueued = status.queued,
+            pullFailed = status.pullFailed
         )
     }.stateIn(
         scope = viewModelScope,
@@ -166,11 +188,6 @@ class IssueListViewModel(
         }
     }
 
-    private fun androidx.work.WorkInfo.State.isRunning() =
-        this == androidx.work.WorkInfo.State.RUNNING ||
-            this == androidx.work.WorkInfo.State.ENQUEUED ||
-            this == androidx.work.WorkInfo.State.BLOCKED
-
     private data class VisibleIssues(
         val issues: List<IssueEntity>,
         val query: String,
@@ -181,7 +198,9 @@ class IssueListViewModel(
         val pending: Int,
         val failed: Int,
         val online: Boolean,
-        val syncing: Boolean
+        val syncing: Boolean,
+        val queued: Boolean,
+        val pullFailed: Boolean
     )
 
     companion object {
