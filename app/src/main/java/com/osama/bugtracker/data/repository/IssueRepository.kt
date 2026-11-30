@@ -19,9 +19,7 @@ import com.osama.bugtracker.data.remote.IssueApi
 import com.osama.bugtracker.data.remote.RemoteIssueParser
 import com.osama.bugtracker.data.remote.remoteIssueToJson
 import com.osama.bugtracker.data.remote.RetrofitProvider
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.Flow
 import retrofit2.HttpException
@@ -37,6 +35,32 @@ sealed class SyncResult {
 }
 
 /**
+ * Broad category of a synchronization failure, used to decide whether automatic retry is useful.
+ */
+enum class ErrorCategory {
+    TRANSIENT,
+    PERMANENT,
+    UNCERTAIN,
+    LOOKUP_INCOMPLETE
+}
+
+/**
+ * Structured outcome of one synchronization pass.
+ *
+ * Result.success() from WorkManager only means the worker finished; the real per-issue outcome
+ * remains available through Room and the repository flows.
+ */
+data class SyncReport(
+    val succeeded: Int = 0,
+    val transientFailures: Int = 0,
+    val permanentFailures: Int = 0,
+    val skippedExhausted: Int = 0
+) {
+    val hasEligibleTransientFailures: Boolean
+        get() = transientFailures > 0
+}
+
+/**
  * Single source of truth for issue data.
  *
  * Room is the primary data source. All issue changes are written to Room before remote
@@ -45,14 +69,27 @@ sealed class SyncResult {
 class IssueRepository private constructor(
     private val dao: IssueDao,
     private val api: IssueApi,
-    private val appScope: CoroutineScope
+    private val requestSync: () -> Unit
 ) {
 
     fun observeIssues(): Flow<List<IssueEntity>> = dao.observeIssues()
 
     fun observeIssue(issueId: Long): Flow<List<IssueEntity>> = dao.observeIssue(issueId)
 
+    /** Observes the number of locally pending issues. */
+    fun observePendingCount(): Flow<Int> = dao.observePendingCount()
+
+    /** Observes the number of pending issues that exhausted their automatic attempts. */
+    fun observeFailedCount(): Flow<Int> = dao.observeFailedCount(MAX_ATTEMPTS_PER_ISSUE)
+
     suspend fun getIssue(issueId: Long): IssueEntity? = dao.getIssue(issueId)
+
+    /** Returns true when at least one issue is still eligible for automatic retry. */
+    suspend fun hasEligiblePending(): Boolean =
+        dao.getPendingAndRetryEligible(MAX_ATTEMPTS_PER_ISSUE).isNotEmpty()
+
+    suspend fun failedIssues(): List<IssueEntity> =
+        dao.getFailedIssues(MAX_ATTEMPTS_PER_ISSUE)
 
     /**
      * Creates a new issue locally and schedules synchronization.
@@ -65,10 +102,22 @@ class IssueRepository private constructor(
         description: String,
         priority: IssuePriority,
         status: IssueStatus
+    ): IssueEntity = createIssue(title, description, priority, status, UUID.randomUUID().toString())
+
+    /**
+     * Creates an issue with a caller-supplied stable client id, used to preserve a draft UUID
+     * across form recreation and repeated save attempts.
+     */
+    suspend fun createIssue(
+        title: String,
+        description: String,
+        priority: IssuePriority,
+        status: IssueStatus,
+        clientIssueId: String
     ): IssueEntity {
         val now = System.currentTimeMillis()
         val entity = IssueEntity(
-            clientIssueId = UUID.randomUUID().toString(),
+            clientIssueId = clientIssueId,
             title = title.trim(),
             description = description,
             priority = priority,
@@ -83,10 +132,8 @@ class IssueRepository private constructor(
         val id = dao.insertIssue(entity)
         val created = entity.copy(id = id)
 
-        // Trigger synchronization without blocking the local write.
-        appScope.launch {
-            sync()
-        }
+        // Request background synchronization without blocking the local write.
+        requestSync()
 
         return created
     }
@@ -122,9 +169,7 @@ class IssueRepository private constructor(
         )
         dao.updateIssue(updated)
 
-        appScope.launch {
-            sync()
-        }
+        requestSync()
     }
 
     /**
@@ -151,9 +196,7 @@ class IssueRepository private constructor(
         )
         dao.updateIssue(updated)
 
-        appScope.launch {
-            sync()
-        }
+        requestSync()
     }
 
     /**
@@ -177,9 +220,7 @@ class IssueRepository private constructor(
             dao.updateIssue(updated)
         }
 
-        appScope.launch {
-            sync()
-        }
+        requestSync()
     }
 
     /**
@@ -188,44 +229,92 @@ class IssueRepository private constructor(
      * Push and pull are clearly separated. Each issue is processed independently so one failure
      * does not block the others.
      */
-    suspend fun sync(): SyncResult {
-        val pushErrors = mutableListOf<String>()
-        withContext(Dispatchers.IO) {
-            pushPendingChanges(pushErrors)
-            pullRemoteChanges(pushErrors)
-        }
-        return if (pushErrors.isEmpty()) {
+    suspend fun sync(forcePull: Boolean = true): SyncResult {
+        val report = syncOnce(forcePull)
+        return if (report.transientFailures == 0 && report.permanentFailures == 0) {
             SyncResult.Success
         } else {
-            SyncResult.Failed(pushErrors.distinct().joinToString("; "))
+            SyncResult.Failed("Synchronization reported incomplete issues.")
         }
+    }
+
+    /**
+     * Performs one synchronization pass and returns a structured report.
+     *
+     * Only issues below [MAX_ATTEMPTS_PER_ISSUE] are processed. A remote pull is performed when
+     * requested. This is the entry point used by the WorkManager worker.
+     */
+    suspend fun syncOnce(forcePull: Boolean = false): SyncReport = withContext(Dispatchers.IO) {
+        val errors = mutableListOf<String>()
+        val categories = mutableListOf<ErrorCategory>()
+        val (succeeded, exhausted) = pushPendingChanges(errors, categories)
+        if (forcePull) {
+            pullRemoteChanges(errors)
+        }
+        SyncReport(
+            succeeded = succeeded,
+            transientFailures = categories.count {
+                it == ErrorCategory.TRANSIENT || it == ErrorCategory.UNCERTAIN ||
+                    it == ErrorCategory.LOOKUP_INCOMPLETE
+            },
+            permanentFailures = categories.count { it == ErrorCategory.PERMANENT },
+            skippedExhausted = exhausted
+        )
+    }
+
+    /**
+     * Resets failed issues so an explicit manual retry can attempt them again.
+     *
+     * Ticket data, clientIssueId and remoteId are preserved.
+     */
+    suspend fun retryFailed() {
+        dao.resetFailedAttempts(MAX_ATTEMPTS_PER_ISSUE)
     }
 
     // ------------------------------------------------------------------
     // Push pending changes
     // ------------------------------------------------------------------
 
-    private suspend fun pushPendingChanges(errors: MutableList<String>) {
-        // A. Creates first.
-        val creates = dao.getAllPendingIssues().filter { it.syncState == SyncState.PENDING_CREATE }
-        for (issue in creates) {
-            processCreate(issue, errors)
-        }
+    private suspend fun pushPendingChanges(
+        errors: MutableList<String>,
+        categories: MutableList<ErrorCategory>
+    ): Pair<Int, Int> {
+        var succeeded = 0
+        val pending = dao.getAllPendingIssues()
+        val exhausted = pending.count { it.syncAttempts >= MAX_ATTEMPTS_PER_ISSUE }
+        val eligible = pending.filter { it.syncAttempts < MAX_ATTEMPTS_PER_ISSUE }
 
-        // B. Updates.
-        val updates = dao.getAllPendingIssues().filter { it.syncState == SyncState.PENDING_UPDATE }
-        for (issue in updates) {
-            processUpdate(issue, errors)
+        // Creates, then updates, then deletes. Each issue is isolated.
+        for (state in listOf(
+            SyncState.PENDING_CREATE,
+            SyncState.PENDING_UPDATE,
+            SyncState.PENDING_DELETE
+        )) {
+            for (issue in eligible.filter { it.syncState == state }) {
+                val category = try {
+                    when (state) {
+                        SyncState.PENDING_CREATE -> processCreate(issue, errors)
+                        SyncState.PENDING_UPDATE -> processUpdate(issue, errors)
+                        SyncState.PENDING_DELETE -> processDelete(issue, errors)
+                        else -> null
+                    }
+                } catch (_: Exception) {
+                    ErrorCategory.TRANSIENT
+                }
+                if (category == null) {
+                    succeeded++
+                } else {
+                    categories.add(category)
+                }
+            }
         }
-
-        // C. Deletes.
-        val deletes = dao.getAllPendingIssues().filter { it.syncState == SyncState.PENDING_DELETE }
-        for (issue in deletes) {
-            processDelete(issue, errors)
-        }
+        return Pair(succeeded, exhausted)
     }
 
-    private suspend fun processCreate(issue: IssueEntity, errors: MutableList<String>) {
+    private suspend fun processCreate(
+        issue: IssueEntity,
+        errors: MutableList<String>
+    ): ErrorCategory? {
         // Uncertain outcome from a previous POST: try to recover before sending another POST.
         if (issue.remoteCreateMayHaveSucceeded) {
             val recovered = recoverRemoteIdByClientIssueId(issue.clientIssueId)
@@ -239,12 +328,12 @@ class IssueRepository private constructor(
                         remoteCreateMayHaveSucceeded = false
                     )
                 )
-                return
+                return null
             }
             if (!recovered.lookupComplete) {
                 // Lookup could not be completed reliably: do not blindly POST again.
                 errors.add("Unable to confirm remote state for issue '${issue.title}'. Keeping pending.")
-                return
+                return ErrorCategory.LOOKUP_INCOMPLETE
             }
             // Complete lookup succeeded and no match exists: safe to retry POST.
         }
@@ -259,7 +348,7 @@ class IssueRepository private constructor(
         dao.updateIssue(marking)
 
         val result = sendCreate(marking)
-        when (result) {
+        return when (result) {
             is CreateResult.Success -> {
                 dao.updateIssue(
                     marking.copy(
@@ -270,6 +359,7 @@ class IssueRepository private constructor(
                         remoteCreateMayHaveSucceeded = false
                     )
                 )
+                null
             }
             is CreateResult.Uncertain -> {
                 // Keep the uncertain marker so a future sync can recover via lookup.
@@ -280,27 +370,37 @@ class IssueRepository private constructor(
                     )
                 )
                 errors.add(result.error ?: "Sync failed for '${issue.title}'.")
+                ErrorCategory.UNCERTAIN
             }
             is CreateResult.Failure -> {
+                val attempts = if (result.category == ErrorCategory.PERMANENT) {
+                    MAX_ATTEMPTS_PER_ISSUE
+                } else {
+                    nextAttempts
+                }
                 dao.updateIssue(
                     marking.copy(
-                        syncAttempts = nextAttempts,
+                        syncAttempts = attempts,
                         lastSyncError = result.error
                     )
                 )
                 errors.add(result.error ?: "Sync failed for '${issue.title}'.")
+                result.category
             }
         }
     }
 
-    private suspend fun processUpdate(issue: IssueEntity, errors: MutableList<String>) {
-        val remoteId = issue.remoteId ?: return
+    private suspend fun processUpdate(
+        issue: IssueEntity,
+        errors: MutableList<String>
+    ): ErrorCategory? {
+        val remoteId = issue.remoteId ?: return null
         val nextAttempts = issue.syncAttempts + 1
         val marking = issue.copy(syncAttempts = nextAttempts, lastSyncError = null)
         dao.updateIssue(marking)
 
         val result = sendUpdate(remoteId, marking)
-        when (result) {
+        return when (result) {
             is UpdateResult.Success -> {
                 dao.updateIssue(
                     marking.copy(
@@ -309,19 +409,26 @@ class IssueRepository private constructor(
                         lastSyncError = null
                     )
                 )
+                null
             }
             is UpdateResult.Missing -> {
                 recoverOrRecreateAfterMissing(marking, errors)
             }
             is UpdateResult.Failure -> {
+                val attempts = if (result.category == ErrorCategory.PERMANENT) {
+                    MAX_ATTEMPTS_PER_ISSUE
+                } else {
+                    nextAttempts
+                }
                 dao.updateIssue(
                     marking.copy(
                         syncState = SyncState.PENDING_UPDATE,
-                        syncAttempts = nextAttempts,
+                        syncAttempts = attempts,
                         lastSyncError = result.error
                     )
                 )
                 errors.add(result.error ?: "Sync failed for '${issue.title}'.")
+                result.category
             }
         }
     }
@@ -335,7 +442,7 @@ class IssueRepository private constructor(
     private suspend fun recoverOrRecreateAfterMissing(
         issue: IssueEntity,
         errors: MutableList<String>
-    ) {
+    ): ErrorCategory? {
         val recovered = recoverRemoteIdByClientIssueId(issue.clientIssueId)
         if (recovered.found) {
             dao.updateIssue(
@@ -347,7 +454,7 @@ class IssueRepository private constructor(
                     remoteCreateMayHaveSucceeded = false
                 )
             )
-            return
+            return null
         }
         if (!recovered.lookupComplete) {
             // The public list may be incomplete: no blind recreate.
@@ -359,12 +466,12 @@ class IssueRepository private constructor(
                 )
             )
             errors.add("Remote record missing for '${issue.title}' and lookup could not be completed.")
-            return
+            return ErrorCategory.LOOKUP_INCOMPLETE
         }
 
         // Complete lookup found no matching record: recreate using the same clientIssueId.
         val creation = sendCreate(issue.copy(remoteCreateMayHaveSucceeded = true))
-        when (creation) {
+        return when (creation) {
             is CreateResult.Success -> {
                 dao.updateIssue(
                     issue.copy(
@@ -375,6 +482,7 @@ class IssueRepository private constructor(
                         remoteCreateMayHaveSucceeded = false
                     )
                 )
+                null
             }
             is CreateResult.Uncertain -> {
                 dao.updateIssue(
@@ -386,41 +494,53 @@ class IssueRepository private constructor(
                     )
                 )
                 errors.add(creation.error ?: "Recreation outcome is uncertain for '${issue.title}'.")
+                ErrorCategory.UNCERTAIN
             }
             is CreateResult.Failure -> {
+                val attempts = if (creation.category == ErrorCategory.PERMANENT) {
+                    MAX_ATTEMPTS_PER_ISSUE
+                } else {
+                    issue.syncAttempts + 1
+                }
                 dao.updateIssue(
                     issue.copy(
                         syncState = SyncState.PENDING_UPDATE,
-                        syncAttempts = issue.syncAttempts + 1,
+                        syncAttempts = attempts,
                         lastSyncError = creation.error,
                         remoteCreateMayHaveSucceeded = true
                     )
                 )
                 errors.add(creation.error ?: "Recreation failed for '${issue.title}'.")
+                creation.category
             }
         }
     }
 
-    private suspend fun processDelete(issue: IssueEntity, errors: MutableList<String>) {
+    private suspend fun processDelete(
+        issue: IssueEntity,
+        errors: MutableList<String>
+    ): ErrorCategory? {
         val remoteId = issue.remoteId
 
         if (remoteId != null) {
             val result = sendDelete(remoteId)
-            when {
-                result.isSuccess || result.isAlreadyGone -> {
-                    dao.deleteIssueById(issue.id)
-                }
-                else -> {
-                    dao.updateIssue(
-                        issue.copy(
-                            syncAttempts = issue.syncAttempts + 1,
-                            lastSyncError = result.error
-                        )
-                    )
-                    errors.add(result.error ?: "Sync failed for '${issue.title}'.")
-                }
+            if (result.isSuccess || result.isAlreadyGone) {
+                dao.deleteIssueById(issue.id)
+                return null
             }
-            return
+            val attempts = if (result.category == ErrorCategory.PERMANENT) {
+                MAX_ATTEMPTS_PER_ISSUE
+            } else {
+                issue.syncAttempts + 1
+            }
+            dao.updateIssue(
+                issue.copy(
+                    syncAttempts = attempts,
+                    lastSyncError = result.error
+                )
+            )
+            errors.add(result.error ?: "Sync failed for '${issue.title}'.")
+            return result.category
         }
 
         if (issue.remoteCreateMayHaveSucceeded) {
@@ -428,25 +548,25 @@ class IssueRepository private constructor(
             if (recovered.found) {
                 val foundRemoteId = recovered.remoteId ?: ""
                 val result = sendDelete(foundRemoteId)
-                when {
-                    result.isSuccess || result.isAlreadyGone -> {
-                        dao.deleteIssueById(issue.id)
-                    }
-                    else -> {
-                        errors.add(result.error ?: "Unable to delete remote record for '${issue.title}'.")
-                    }
+                if (result.isSuccess || result.isAlreadyGone) {
+                    dao.deleteIssueById(issue.id)
+                    return null
                 }
-            } else if (recovered.lookupComplete) {
+                errors.add(result.error ?: "Unable to delete remote record for '${issue.title}'.")
+                return result.category
+            }
+            if (recovered.lookupComplete) {
                 // Complete lookup confirms no remote record: safe to hard-delete locally.
                 dao.deleteIssueById(issue.id)
-            } else {
-                errors.add("Unable to confirm remote state for issue '${issue.title}'. Keeping deletion pending.")
+                return null
             }
-            return
+            errors.add("Unable to confirm remote state for issue '${issue.title}'. Keeping deletion pending.")
+            return ErrorCategory.LOOKUP_INCOMPLETE
         }
 
         // No remote creation attempted and no remote id: hard-delete locally.
         dao.deleteIssueById(issue.id)
+        return null
     }
 
     // ------------------------------------------------------------------
@@ -467,17 +587,21 @@ class IssueRepository private constructor(
         return try {
             val response = api.createObject(body)
             if (response.isSuccessful) {
-                val remoteId = RemoteIssueParser.parse(response.body() ?: return CreateResult.Failure("Empty response")).id
+                val remoteId = RemoteIssueParser.parse(
+                    response.body() ?: return CreateResult.Failure(
+                        "Empty response", ErrorCategory.TRANSIENT
+                    )
+                ).id
                 if (remoteId.isNotEmpty()) {
                     CreateResult.Success(remoteId)
                 } else {
                     CreateResult.Uncertain("Remote created the record but returned no id.")
                 }
             } else {
-                CreateResult.Failure(mapHttpError(response))
+                CreateResult.Failure(mapHttpError(response), httpCategory(response.code()))
             }
         } catch (e: HttpException) {
-            CreateResult.Failure(mapHttpError(e.response()))
+            CreateResult.Failure(mapHttpError(e.response()), httpCategory(e.code()))
         } catch (e: Exception) {
             // Network or timeout failure: outcome is uncertain, keep the marker.
             CreateResult.Uncertain(e.message ?: "Network failure while creating issue.")
@@ -502,15 +626,18 @@ class IssueRepository private constructor(
             } else if (response.code() == 404 || response.code() == 410) {
                 UpdateResult.Missing
             } else {
-                UpdateResult.Failure(mapHttpError(response))
+                UpdateResult.Failure(mapHttpError(response), httpCategory(response.code()))
             }
         } catch (e: HttpException) {
             when (e.code()) {
                 404, 410 -> UpdateResult.Missing
-                else -> UpdateResult.Failure(mapHttpError(e.response()))
+                else -> UpdateResult.Failure(mapHttpError(e.response()), httpCategory(e.code()))
             }
         } catch (e: Exception) {
-            UpdateResult.Failure(e.message ?: "Network failure while updating issue.")
+            UpdateResult.Failure(
+                e.message ?: "Network failure while updating issue.",
+                ErrorCategory.TRANSIENT
+            )
         }
     }
 
@@ -520,15 +647,18 @@ class IssueRepository private constructor(
             when {
                 response.isSuccessful -> DeleteResult.Success
                 response.code() == 404 || response.code() == 410 -> DeleteResult.AlreadyGone
-                else -> DeleteResult.Failure(mapHttpError(response))
+                else -> DeleteResult.Failure(mapHttpError(response), httpCategory(response.code()))
             }
         } catch (e: HttpException) {
             when (e.code()) {
                 404, 410 -> DeleteResult.AlreadyGone
-                else -> DeleteResult.Failure(mapHttpError(e.response()))
+                else -> DeleteResult.Failure(mapHttpError(e.response()), httpCategory(e.code()))
             }
         } catch (e: Exception) {
-            DeleteResult.Failure(e.message ?: "Network failure while deleting issue.")
+            DeleteResult.Failure(
+                e.message ?: "Network failure while deleting issue.",
+                ErrorCategory.TRANSIENT
+            )
         }
     }
 
@@ -641,54 +771,59 @@ class IssueRepository private constructor(
 
     private sealed class CreateResult {
         abstract val error: String?
+        abstract val category: ErrorCategory
         abstract val isSuccess: Boolean
-        abstract val isUncertain: Boolean
         data class Success(val remoteId: String) : CreateResult() {
             override val error: String? = null
+            override val category: ErrorCategory = ErrorCategory.TRANSIENT
             override val isSuccess: Boolean = true
-            override val isUncertain: Boolean = false
         }
         data class Uncertain(override val error: String?) : CreateResult() {
+            override val category: ErrorCategory = ErrorCategory.UNCERTAIN
             override val isSuccess: Boolean = false
-            override val isUncertain: Boolean = true
         }
-        data class Failure(override val error: String?) : CreateResult() {
+        data class Failure(override val error: String?, override val category: ErrorCategory) : CreateResult() {
             override val isSuccess: Boolean = false
-            override val isUncertain: Boolean = false
         }
     }
 
     private sealed class UpdateResult {
         abstract val error: String?
+        abstract val category: ErrorCategory
         abstract val isSuccess: Boolean
         object Success : UpdateResult() {
             override val error: String? = null
+            override val category: ErrorCategory = ErrorCategory.TRANSIENT
             override val isSuccess: Boolean = true
         }
         object Missing : UpdateResult() {
             override val error: String? = null
+            override val category: ErrorCategory = ErrorCategory.PERMANENT
             override val isSuccess: Boolean = false
         }
-        data class Failure(override val error: String?) : UpdateResult() {
+        data class Failure(override val error: String?, override val category: ErrorCategory) : UpdateResult() {
             override val isSuccess: Boolean = false
         }
     }
 
     private sealed class DeleteResult {
         abstract val error: String?
+        abstract val category: ErrorCategory
         abstract val isSuccess: Boolean
         abstract val isAlreadyGone: Boolean
         object Success : DeleteResult() {
             override val error: String? = null
+            override val category: ErrorCategory = ErrorCategory.TRANSIENT
             override val isSuccess: Boolean = true
             override val isAlreadyGone: Boolean = false
         }
         object AlreadyGone : DeleteResult() {
             override val error: String? = null
+            override val category: ErrorCategory = ErrorCategory.TRANSIENT
             override val isSuccess: Boolean = true
             override val isAlreadyGone: Boolean = true
         }
-        data class Failure(override val error: String?) : DeleteResult() {
+        data class Failure(override val error: String?, override val category: ErrorCategory) : DeleteResult() {
             override val isSuccess: Boolean = false
             override val isAlreadyGone: Boolean = false
         }
@@ -699,6 +834,20 @@ class IssueRepository private constructor(
         val remoteId: String?,
         val lookupComplete: Boolean
     )
+
+    /**
+     * Classifies an HTTP status into a retry category.
+     *
+     * Timeout, rate-limit and server errors are transient. Other 4xx responses are permanent.
+     */
+    private fun httpCategory(code: Int?): ErrorCategory {
+        return when (code) {
+            408, 429 -> ErrorCategory.TRANSIENT
+            in 500..599 -> ErrorCategory.TRANSIENT
+            in 400..499 -> ErrorCategory.PERMANENT
+            else -> ErrorCategory.TRANSIENT
+        }
+    }
 
     private fun mapHttpError(response: retrofit2.Response<*>?): String {
         if (response == null) return "Network failure."
@@ -717,13 +866,16 @@ class IssueRepository private constructor(
         @Volatile
         private var INSTANCE: IssueRepository? = null
 
-        fun getInstance(context: Context, appScope: CoroutineScope): IssueRepository {
+        fun getInstance(
+            context: Context,
+            requestSync: () -> Unit
+        ): IssueRepository {
             return INSTANCE ?: synchronized(this) {
                 val database = AppDatabase.getDatabase(context)
                 val instance = IssueRepository(
                     dao = database.issueDao(),
                     api = RetrofitProvider.getApi(),
-                    appScope = appScope
+                    requestSync = requestSync
                 )
                 INSTANCE = instance
                 instance

@@ -74,6 +74,41 @@ interface IssueDao {
     suspend fun getPendingAndRetryEligible(maxAttempts: Int): List<IssueEntity>
 
     /**
+     * Observes the number of issues that are pending and still below the retry limit.
+     */
+    @Query(
+        "SELECT COUNT(*) FROM issues WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE')"
+    )
+    fun observePendingCount(): Flow<Int>
+
+    /**
+     * Observes the number of pending issues that exhausted their automatic attempts.
+     */
+    @Query(
+        "SELECT COUNT(*) FROM issues WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE') " +
+            "AND syncAttempts >= :maxAttempts"
+    )
+    fun observeFailedCount(maxAttempts: Int): Flow<Int>
+
+    /**
+     * Gets pending issues that exhausted their automatic attempts.
+     */
+    @Query(
+        "SELECT * FROM issues WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE') " +
+            "AND syncAttempts >= :maxAttempts"
+    )
+    suspend fun getFailedIssues(maxAttempts: Int): List<IssueEntity>
+
+    /**
+     * Resets retry metadata for failed issues so an explicit manual retry can run.
+     */
+    @Query(
+        "UPDATE issues SET syncAttempts = 0, lastSyncError = NULL " +
+            "WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE') AND syncAttempts >= :maxAttempts"
+    )
+    suspend fun resetFailedAttempts(maxAttempts: Int)
+
+    /**
      * Inserts an issue, replacing any existing row with the same id.
      */
     @Insert(onConflict = OnConflictStrategy.REPLACE)
