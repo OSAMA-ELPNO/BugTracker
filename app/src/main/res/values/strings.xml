@@ -1,0 +1,81 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Application -->
+    <string name="app_name">Bug Tracker</string>
+
+    <!-- About -->
+    <string name="about_action">About</string>
+    <string name="about_app_name">Bug Tracker</string>
+    <string name="about_author">Author: Osama Anwar Mohsen</string>
+    <string name="about_assignment">Assignment Activity Unit 3</string>
+    <string name="about_version">Version: %s</string>
+
+    <!-- Issue list -->
+    <string name="search_hint">Search issues</string>
+    <string name="filter_all">All</string>
+    <string name="filter_open">Open</string>
+    <string name="filter_in_progress">In Progress</string>
+    <string name="filter_resolved">Resolved</string>
+    <string name="filter_closed">Closed</string>
+    <string name="empty_state_title">No issues yet</string>
+    <string name="empty_state_message">You have not created any issue reports. Tap the plus button to create your first issue.</string>
+    <string name="empty_state_action">New Issue</string>
+    <string name="fab_new_issue">New issue</string>
+    <string name="pull_to_refresh">Pull to refresh</string>
+    <string name="sync_status_synced">Synced</string>
+    <string name="sync_status_pending">Pending</string>
+    <string name="sync_status_failed">Failed</string>
+
+    <!-- Priorities -->
+    <string name="priority_low">Low</string>
+    <string name="priority_medium">Medium</string>
+    <string name="priority_high">High</string>
+    <string name="priority_critical">Critical</string>
+
+    <!-- Statuses -->
+    <string name="status_open">Open</string>
+    <string name="status_in_progress">In Progress</string>
+    <string name="status_resolved">Resolved</string>
+    <string name="status_closed">Closed</string>
+
+    <!-- Issue detail -->
+    <string name="detail_title">Title</string>
+    <string name="detail_description">Description</string>
+    <string name="detail_priority">Priority</string>
+    <string name="detail_status">Status</string>
+    <string name="detail_created">Created</string>
+    <string name="detail_updated">Last updated</string>
+    <string name="detail_sync_status">Sync status</string>
+    <string name="detail_last_error">Last sync error</string>
+    <string name="detail_no_error">No errors</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_change_status">Change status</string>
+
+    <!-- Delete confirmation -->
+    <string name="confirm_delete_title">Delete issue?</string>
+    <string name="confirm_delete_message">This issue will be removed locally. If it was already synchronized, the remote record will also be deleted on the next sync.</string>
+    <string name="confirm_delete_button">Delete</string>
+    <string name="confirm_cancel_button">Cancel</string>
+
+    <!-- Issue editor -->
+    <string name="editor_title_create">New Issue</string>
+    <string name="editor_title_edit">Edit Issue</string>
+    <string name="field_title">Title</string>
+    <string name="field_title_hint">Enter issue title</string>
+    <string name="field_description">Description</string>
+    <string name="field_description_hint">Enter issue description</string>
+    <string name="field_priority">Priority</string>
+    <string name="field_status">Status</string>
+    <string name="button_save">Save</string>
+    <string name="button_cancel">Cancel</string>
+
+    <!-- Validation -->
+    <string name="validation_title_required">Title is required</string>
+    <string name="validation_title_too_long">Title must be 100 characters or fewer</string>
+
+    <!-- Sync -->
+    <string name="sync_started">Synchronizing issues...</string>
+    <string name="sync_completed">Synchronization completed.</string>
+    <string name="sync_failed">Synchronization failed: %s</string>
+    <string name="error_network_unavailable">Network is unavailable. Changes are saved locally and will sync when connectivity returns.</string>
+</resources>
