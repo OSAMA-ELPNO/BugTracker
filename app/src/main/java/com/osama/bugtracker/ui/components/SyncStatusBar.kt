@@ -20,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.osama.bugtracker.R
@@ -71,8 +72,12 @@ fun SyncStatusBar(
                 Text(
                     text = when {
                         !isOnline -> stringResource(R.string.status_offline)
-                        failedCount > 0 -> stringResource(R.string.status_failed_count, failedCount)
-                        pendingCount > 0 -> stringResource(R.string.status_pending_count, pendingCount)
+                        failedCount > 0 -> pluralStringResource(
+                            R.plurals.status_failed_count, failedCount, failedCount
+                        )
+                        pendingCount > 0 -> pluralStringResource(
+                            R.plurals.status_pending_count, pendingCount, pendingCount
+                        )
                         else -> stringResource(R.string.status_all_synced)
                     },
                     style = T.BodySmall,

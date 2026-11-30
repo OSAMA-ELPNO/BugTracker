@@ -9,7 +9,6 @@
 package com.osama.bugtracker.data.local
 
 import androidx.room.Dao
-import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
@@ -77,7 +76,8 @@ interface IssueDao {
      * Observes the number of issues that are pending and still below the retry limit.
      */
     @Query(
-        "SELECT COUNT(*) FROM issues WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE')"
+        "SELECT COUNT(*) FROM issues WHERE syncState IN " +
+            "('PENDING_CREATE','PENDING_UPDATE','PENDING_DELETE')"
     )
     fun observePendingCount(): Flow<Int>
 
@@ -85,16 +85,18 @@ interface IssueDao {
      * Observes the number of pending issues that exhausted their automatic attempts.
      */
     @Query(
-        "SELECT COUNT(*) FROM issues WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE') " +
+        "SELECT COUNT(*) FROM issues WHERE syncState IN " +
+            "('PENDING_CREATE','PENDING_UPDATE','PENDING_DELETE') " +
             "AND syncAttempts >= :maxAttempts"
     )
     fun observeFailedCount(maxAttempts: Int): Flow<Int>
 
     /**
-     * Gets pending issues that exhausted their automatic attempts.
+     * Gets pending issues that exhausted their automatic attempts, including failed deletions.
      */
     @Query(
-        "SELECT * FROM issues WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE') " +
+        "SELECT * FROM issues WHERE syncState IN " +
+            "('PENDING_CREATE','PENDING_UPDATE','PENDING_DELETE') " +
             "AND syncAttempts >= :maxAttempts"
     )
     suspend fun getFailedIssues(maxAttempts: Int): List<IssueEntity>
@@ -104,15 +106,30 @@ interface IssueDao {
      */
     @Query(
         "UPDATE issues SET syncAttempts = 0, lastSyncError = NULL " +
-            "WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE') AND syncAttempts >= :maxAttempts"
+            "WHERE syncState IN ('PENDING_CREATE','PENDING_UPDATE','PENDING_DELETE') " +
+            "AND syncAttempts >= :maxAttempts"
     )
     suspend fun resetFailedAttempts(maxAttempts: Int)
 
     /**
-     * Inserts an issue, replacing any existing row with the same id.
+     * Inserts an issue without replacing an existing row with the same clientIssueId.
      */
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIssue(issue: IssueEntity): Long
+
+    /**
+     * Inserts an issue, or returns the existing record when the stable client id is already used.
+     *
+     * The unique index on clientIssueId and this transaction handle concurrent duplicate drafts.
+     */
+    @androidx.room.Transaction
+    suspend fun insertOrGet(issue: IssueEntity): IssueEntity {
+        getIssueByClientIssueId(issue.clientIssueId)?.let { return it }
+        val id = insertIssue(issue)
+        if (id != -1L) return issue.copy(id = id)
+        return getIssueByClientIssueId(issue.clientIssueId)
+            ?: throw IllegalStateException("Unable to persist or retrieve issue draft")
+    }
 
     /**
      * Updates an existing issue.

@@ -54,11 +54,9 @@ data class SyncReport(
     val succeeded: Int = 0,
     val transientFailures: Int = 0,
     val permanentFailures: Int = 0,
-    val skippedExhausted: Int = 0
-) {
-    val hasEligibleTransientFailures: Boolean
-        get() = transientFailures > 0
-}
+    val skippedExhausted: Int = 0,
+    val retryableRemaining: Boolean = false
+)
 
 /**
  * Single source of truth for issue data.
@@ -129,11 +127,12 @@ class IssueRepository private constructor(
             lastSyncError = null,
             remoteCreateMayHaveSucceeded = false
         )
-        val id = dao.insertIssue(entity)
-        val created = entity.copy(id = id)
+        val created = dao.insertOrGet(entity)
 
-        // Request background synchronization without blocking the local write.
-        requestSync()
+        // Request synchronization only when the resolved record still needs it.
+        if (created.syncState != SyncState.SYNCED) {
+            requestSync()
+        }
 
         return created
     }
@@ -148,7 +147,8 @@ class IssueRepository private constructor(
         issueId: Long,
         title: String,
         description: String,
-        priority: IssuePriority
+        priority: IssuePriority,
+        status: IssueStatus
     ) {
         val existing = dao.getIssue(issueId) ?: return
         val now = System.currentTimeMillis()
@@ -161,11 +161,11 @@ class IssueRepository private constructor(
             title = title.trim(),
             description = description,
             priority = priority,
+            status = status,
             updatedAt = now,
             syncState = newSyncState,
             syncAttempts = 0,
-            lastSyncError = null,
-            remoteCreateMayHaveSucceeded = false
+            lastSyncError = null
         )
         dao.updateIssue(updated)
 
@@ -191,8 +191,7 @@ class IssueRepository private constructor(
             updatedAt = now,
             syncState = newSyncState,
             syncAttempts = 0,
-            lastSyncError = null,
-            remoteCreateMayHaveSucceeded = false
+            lastSyncError = null
         )
         dao.updateIssue(updated)
 
@@ -251,6 +250,10 @@ class IssueRepository private constructor(
         if (forcePull) {
             pullRemoteChanges(errors)
         }
+        val retryableRemaining = dao
+            .getPendingAndRetryEligible(MAX_ATTEMPTS_PER_ISSUE)
+            .isNotEmpty()
+
         SyncReport(
             succeeded = succeeded,
             transientFailures = categories.count {
@@ -258,7 +261,8 @@ class IssueRepository private constructor(
                     it == ErrorCategory.LOOKUP_INCOMPLETE
             },
             permanentFailures = categories.count { it == ErrorCategory.PERMANENT },
-            skippedExhausted = exhausted
+            skippedExhausted = exhausted,
+            retryableRemaining = retryableRemaining
         )
     }
 
@@ -528,31 +532,19 @@ class IssueRepository private constructor(
                 dao.deleteIssueById(issue.id)
                 return null
             }
-            val attempts = if (result.category == ErrorCategory.PERMANENT) {
-                MAX_ATTEMPTS_PER_ISSUE
-            } else {
-                issue.syncAttempts + 1
-            }
-            dao.updateIssue(
-                issue.copy(
-                    syncAttempts = attempts,
-                    lastSyncError = result.error
-                )
-            )
-            errors.add(result.error ?: "Sync failed for '${issue.title}'.")
+            recordDeleteFailure(issue, result.error, result.category, errors)
             return result.category
         }
 
         if (issue.remoteCreateMayHaveSucceeded) {
             val recovered = recoverRemoteIdByClientIssueId(issue.clientIssueId)
-            if (recovered.found) {
-                val foundRemoteId = recovered.remoteId ?: ""
-                val result = sendDelete(foundRemoteId)
+            if (recovered.found && recovered.remoteId != null) {
+                val result = sendDelete(recovered.remoteId)
                 if (result.isSuccess || result.isAlreadyGone) {
                     dao.deleteIssueById(issue.id)
                     return null
                 }
-                errors.add(result.error ?: "Unable to delete remote record for '${issue.title}'.")
+                recordDeleteFailure(issue, result.error, result.category, errors)
                 return result.category
             }
             if (recovered.lookupComplete) {
@@ -560,13 +552,44 @@ class IssueRepository private constructor(
                 dao.deleteIssueById(issue.id)
                 return null
             }
-            errors.add("Unable to confirm remote state for issue '${issue.title}'. Keeping deletion pending.")
+            recordDeleteFailure(
+                issue,
+                "Remote record could not be confirmed.",
+                ErrorCategory.LOOKUP_INCOMPLETE,
+                errors
+            )
             return ErrorCategory.LOOKUP_INCOMPLETE
         }
 
         // No remote creation attempted and no remote id: hard-delete locally.
         dao.deleteIssueById(issue.id)
         return null
+    }
+
+    /**
+     * Persists a failed deletion attempt. Exhausted issues stop being retried automatically.
+     */
+    private suspend fun recordDeleteFailure(
+        issue: IssueEntity,
+        error: String?,
+        category: ErrorCategory,
+        errors: MutableList<String>
+    ) {
+        val attempts = if (category == ErrorCategory.PERMANENT ||
+            issue.syncAttempts + 1 >= MAX_ATTEMPTS_PER_ISSUE
+        ) {
+            MAX_ATTEMPTS_PER_ISSUE
+        } else {
+            issue.syncAttempts + 1
+        }
+        dao.updateIssue(
+            issue.copy(
+                syncState = SyncState.PENDING_DELETE,
+                syncAttempts = attempts,
+                lastSyncError = error
+            )
+        )
+        errors.add(error ?: "Unable to delete remote record for '${issue.title}'.")
     }
 
     // ------------------------------------------------------------------
@@ -666,19 +689,22 @@ class IssueRepository private constructor(
      * Searches the remote workspace for an object matching [clientIssueId].
      *
      * Returns whether a match was found, the recovered remote id, and whether the lookup was
-     * complete. Because the public list endpoint may not return the entire workspace, an incomplete
-     * lookup is treated conservatively: no blind POST is issued.
+     * complete. The public GET /objects endpoint is documented and observed to return the whole
+     * collection as a single JSON array without pagination parameters; a successful array response
+     * is therefore treated as a complete lookup. Any other outcome stays incomplete and no blind
+     * POST is issued.
      */
     private suspend fun recoverRemoteIdByClientIssueId(clientIssueId: String): Recovery {
         return try {
             val response = api.listObjects()
             val body = response.body()
-            val list = when (body) {
-                is kotlinx.serialization.json.JsonArray -> body
-                else -> kotlinx.serialization.json.JsonArray(emptyList())
-            }
+            val list = body as? kotlinx.serialization.json.JsonArray ?: return Recovery(
+                found = false,
+                remoteId = null,
+                lookupComplete = false
+            )
             var foundId: String? = null
-            var complete = response.isSuccessful
+            val complete = response.isSuccessful
             for (element in list) {
                 val remote = RemoteIssueParser.parse(element)
                 if (remote.data != null &&
@@ -717,51 +743,50 @@ class IssueRepository private constructor(
             else -> kotlinx.serialization.json.JsonArray(emptyList())
         }
 
-        val synced = dao.getAllSyncedIssues()
-
         for (element in list) {
             val remote = RemoteIssueParser.parse(element)
-            if (remote.data == null) continue
-            if (RemoteIssueParser.workspace(remote.data) != ApiConfig.WORKSPACE_KEY) continue
+            val data = remote.data ?: continue
+            if (RemoteIssueParser.workspace(data) != ApiConfig.WORKSPACE_KEY) continue
 
-            val clientIssueId = RemoteIssueParser.clientIssueId(remote.data) ?: continue
-            val existing = synced.firstOrNull { it.clientIssueId == clientIssueId }
-            val localPending = dao.getIssueByClientIssueId(clientIssueId)
+            val clientIssueId = RemoteIssueParser.clientIssueId(data) ?: continue
+            val local = dao.getIssueByClientIssueId(clientIssueId)
 
-            if (existing == null && localPending == null) {
-                // Unknown valid remote issue: insert locally as synced.
-                dao.insertIssue(
-                    IssueEntity(
-                        clientIssueId = clientIssueId,
-                        remoteId = remote.id,
-                        title = remote.name ?: "",
-                        description = RemoteIssueParser.description(remote.data) ?: "",
-                        priority = RemoteIssueParser.priority(remote.data) ?: IssuePriority.MEDIUM,
-                        status = RemoteIssueParser.status(remote.data) ?: IssueStatus.OPEN,
-                        createdAt = RemoteIssueParser.createdAt(remote.data) ?: System.currentTimeMillis(),
-                        updatedAt = RemoteIssueParser.updatedAt(remote.data) ?: System.currentTimeMillis(),
-                        syncState = SyncState.SYNCED
-                    )
-                )
-            } else if (existing != null && localPending == null) {
-                // Known synced issue: update local data only if remote is newer.
-                val remoteUpdatedAt = RemoteIssueParser.updatedAt(remote.data) ?: existing.updatedAt
-                if (remoteUpdatedAt > existing.updatedAt) {
-                    dao.updateIssue(
-                        existing.copy(
-                            title = remote.name ?: existing.title,
-                            description = RemoteIssueParser.description(remote.data) ?: existing.description,
-                            priority = RemoteIssueParser.priority(remote.data) ?: existing.priority,
-                            status = RemoteIssueParser.status(remote.data) ?: existing.status,
-                            updatedAt = remoteUpdatedAt
+            when {
+                local == null -> {
+                    // Unknown valid remote issue: insert locally as synced.
+                    dao.insertIssue(
+                        IssueEntity(
+                            clientIssueId = clientIssueId,
+                            remoteId = remote.id,
+                            title = remote.name ?: "",
+                            description = RemoteIssueParser.description(data) ?: "",
+                            priority = RemoteIssueParser.priority(data) ?: IssuePriority.MEDIUM,
+                            status = RemoteIssueParser.status(data) ?: IssueStatus.OPEN,
+                            createdAt = RemoteIssueParser.createdAt(data) ?: System.currentTimeMillis(),
+                            updatedAt = RemoteIssueParser.updatedAt(data) ?: System.currentTimeMillis(),
+                            syncState = SyncState.SYNCED
                         )
                     )
                 }
+                local.syncState == SyncState.SYNCED -> {
+                    val remoteUpdatedAt = RemoteIssueParser.updatedAt(data) ?: local.updatedAt
+                    if (remoteUpdatedAt > local.updatedAt) {
+                        dao.updateIssue(
+                            local.copy(
+                                title = remote.name ?: local.title,
+                                description = RemoteIssueParser.description(data) ?: local.description,
+                                priority = RemoteIssueParser.priority(data) ?: local.priority,
+                                status = RemoteIssueParser.status(data) ?: local.status,
+                                updatedAt = remoteUpdatedAt
+                            )
+                        )
+                    }
+                }
+                else -> {
+                    // Pending records are never overwritten by remote data.
+                }
             }
-            // Locally pending issues are never overwritten with remote data.
-
-            // Remote deletion safety: we do not hard-delete local synced issues merely because they
-            // are absent from a single remote list response; the public list may be incomplete.
+            // A record missing from one list response is never treated as a remote deletion.
         }
     }
 

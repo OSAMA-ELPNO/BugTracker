@@ -11,6 +11,14 @@ It is offline-first: Room is the single source of truth, and a real Retrofit bac
 CRUD. WorkManager performs reliable background synchronization, and Jetpack Compose provides a
 polished Material 3 interface with a deep teal, warm amber, and slate identity.
 
+## Maintenance release v1.2.1
+
+Version 1.2.1 is a correctness and reliability release on top of v1.2. It fixes remote pull merging,
+preserves uncertain remote-creation state across edits, makes local draft creation idempotent,
+persists edited status, counts and retries pending deletions, protects restored edit drafts, and
+requests an initial deferred sync on startup. It also upgrades Android Gradle Plugin to 8.13.2 for
+official API 36 support and clears all project-owned lint warnings.
+
 ## Technology stack
 
 - Kotlin, Jetpack Compose, Material 3, Navigation Compose.
@@ -19,7 +27,7 @@ polished Material 3 interface with a deep teal, warm amber, and slate identity.
 - WorkManager with `CoroutineWorker`, constraints, and exponential backoff.
 - ConnectivityManager callback for real network state.
 - SavedStateHandle with `CreationExtras` for lifecycle-safe form state.
-- Gradle version catalog, minSdk 26, targetSdk 36, Java 17.
+- Gradle version catalog, AGP 8.13.2 with Gradle 8.14, minSdk 26, targetSdk 36, Java 17.
 
 ## Features mapped to the assignment questions
 
@@ -112,7 +120,10 @@ response is never treated as a confirmed remote deletion.
   and no automatic retry is attempted.
 - HTTP 404 or 410 on DELETE is treated as a completed remote deletion and the local record is
   removed. On PUT, a lookup recovers or recreates the record.
-- Each issue has at most five automatic attempts.
+- Each issue has at most five automatic attempts, applied independently to creates, updates, and
+  deletions. Exhausted issues (including failed deletions) stay in Room and stop automatic retry.
+- A complete lookup is required before recreating a remote record; an incomplete lookup keeps the
+  issue pending and does not blindly issue another POST.
 
 ## Manual retry behavior
 
@@ -145,9 +156,9 @@ so polling is avoided and periodic sync runs every 12 hours.
 Branches: `main`, `feature/room-database`, `feature/retrofit-remote`,
 `feature/issue-repository`, `feature/issue-ui`, `hotfix/remote-404-stuck-sync`,
 `feature/sync-retry`, `feature/lifecycle-state`, `feature/ui-polish-and-errors`,
-`release/v1.2`.
+`release/v1.2`, `fix/final-v1.2.1-correctness`.
 
-Release tags: `v1.0`, `v1.1`, `v1.2`.
+Release tags: `v1.0`, `v1.1`, `v1.2`, `v1.2.1`.
 
 ## Build and run
 

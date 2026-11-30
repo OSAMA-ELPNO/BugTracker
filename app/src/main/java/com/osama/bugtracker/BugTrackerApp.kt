@@ -53,6 +53,9 @@ class BugTrackerApp : Application() {
     override fun onCreate() {
         super.onCreate()
         syncScheduler.schedulePeriodicSync()
+        // One initial deferred sync. The worker queries Room first and performs no remote request
+        // when there is nothing pending and no forced pull was requested.
+        syncScheduler.requestSync(forcePull = false)
     }
 
     /**
