@@ -65,9 +65,17 @@ class IssueEditorViewModel(
     )
     private val isEditFlow = savedStateHandle.getStateFlow(KEY_IS_EDIT, false)
 
+    private val baseTitleFlow = savedStateHandle.getStateFlow(KEY_BASE_TITLE, "")
+    private val baseDescriptionFlow = savedStateHandle.getStateFlow(KEY_BASE_DESCRIPTION, "")
+    private val basePriorityFlow = savedStateHandle.getStateFlow(
+        KEY_BASE_PRIORITY, IssuePriority.MEDIUM.name
+    )
+    private val baseStatusFlow = savedStateHandle.getStateFlow(
+        KEY_BASE_STATUS, IssueStatus.OPEN.name
+    )
+
     private val titleError = MutableStateFlow<String?>(null)
     private val isSubmitting = MutableStateFlow(false)
-    private val savedSnapshot = MutableStateFlow<FormSnapshot?>(null)
     private val eventChannel = Channel<EditorEvent>(Channel.BUFFERED)
 
     val events = eventChannel.receiveAsFlow()
@@ -96,12 +104,16 @@ class IssueEditorViewModel(
         initialValue = EditorUiState()
     )
 
+    private val baselineFlow = combine(
+        baseTitleFlow, baseDescriptionFlow, basePriorityFlow, baseStatusFlow
+    ) { title, description, priority, status ->
+        FormValues(title, description, priority.toPriority(), status.toStatus())
+    }
+
     val hasUnsavedChanges: StateFlow<Boolean> = combine(
-        formFlow, savedSnapshot
-    ) { form, snapshot ->
-        snapshot != null && snapshot != FormSnapshot(
-            form.title, form.description, form.priority, form.status
-        )
+        formFlow, baselineFlow
+    ) { form, baseline ->
+        form != baseline
     }.stateIn(
         scope = viewModelScope,
         started = kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000),
@@ -115,12 +127,18 @@ class IssueEditorViewModel(
     }
 
     /**
-     * Attaches the editor mode and loads an existing issue when editing.
+     * Attaches the editor mode and loads Room data only on the first entry into an edit session.
+     *
+     * After supported recreation the initialized marker matches the issue id, so restored form
+     * values in SavedStateHandle are preserved instead of being overwritten by Room data.
      */
     fun attach(issueId: Long?) {
         if (issueId != null) {
             savedStateHandle[KEY_IS_EDIT] = true
             savedStateHandle[KEY_ISSUE_ID] = issueId
+            if (savedStateHandle.get<Long>(KEY_INITIALIZED_ISSUE_ID) == issueId) {
+                return
+            }
             viewModelScope.launch {
                 val issue = repository.getIssue(issueId)
                 if (issue != null) {
@@ -130,20 +148,19 @@ class IssueEditorViewModel(
                         issue.priority.name,
                         issue.status.name
                     )
-                    savedSnapshot.value = FormSnapshot(
-                        issue.title, issue.description, issue.priority, issue.status
-                    )
+                    setBaseline(issue.title, issue.description, issue.priority.name, issue.status.name)
                 }
+                savedStateHandle[KEY_INITIALIZED_ISSUE_ID] = issueId
             }
         } else {
             savedStateHandle[KEY_IS_EDIT] = false
             savedStateHandle[KEY_ISSUE_ID] = null
-            val title = savedStateHandle.get<String>(KEY_TITLE).orEmpty()
-            val description = savedStateHandle.get<String>(KEY_DESCRIPTION).orEmpty()
-            val priority = savedStateHandle.get<String>(KEY_PRIORITY) ?: IssuePriority.MEDIUM.name
-            val status = savedStateHandle.get<String>(KEY_STATUS) ?: IssueStatus.OPEN.name
-            savedSnapshot.value = FormSnapshot(
-                title, description, priority.toPriority(), status.toStatus()
+            savedStateHandle[KEY_INITIALIZED_ISSUE_ID] = null
+            setBaseline(
+                savedStateHandle.get<String>(KEY_TITLE).orEmpty(),
+                savedStateHandle.get<String>(KEY_DESCRIPTION).orEmpty(),
+                savedStateHandle.get<String>(KEY_PRIORITY) ?: IssuePriority.MEDIUM.name,
+                savedStateHandle.get<String>(KEY_STATUS) ?: IssueStatus.OPEN.name
             )
         }
     }
@@ -198,7 +215,7 @@ class IssueEditorViewModel(
 
                 if (uiState.value.isEditMode) {
                     savedStateHandle.get<Long>(KEY_ISSUE_ID)?.let { id ->
-                        repository.updateIssue(id, title, description, priority)
+                        repository.updateIssue(id, title, description, priority, status)
                     }
                 } else {
                     val draftId = savedStateHandle.get<String>(KEY_DRAFT_ID)!!
@@ -228,14 +245,27 @@ class IssueEditorViewModel(
     }
 
     private fun markClean() {
-        val title = savedStateHandle.get<String>(KEY_TITLE).orEmpty()
-        val description = savedStateHandle.get<String>(KEY_DESCRIPTION).orEmpty()
-        val priority = savedStateHandle.get<String>(KEY_PRIORITY).orEmpty().toPriority()
-        val status = savedStateHandle.get<String>(KEY_STATUS).orEmpty().toStatus()
-        savedSnapshot.value = FormSnapshot(title, description, priority, status)
+        setBaseline(
+            savedStateHandle.get<String>(KEY_TITLE).orEmpty(),
+            savedStateHandle.get<String>(KEY_DESCRIPTION).orEmpty(),
+            savedStateHandle.get<String>(KEY_PRIORITY) ?: IssuePriority.MEDIUM.name,
+            savedStateHandle.get<String>(KEY_STATUS) ?: IssueStatus.OPEN.name
+        )
         if (!uiState.value.isEditMode) {
             savedStateHandle[KEY_DRAFT_ID] = UUID.randomUUID().toString()
         }
+    }
+
+    private fun setBaseline(
+        title: String,
+        description: String,
+        priority: String,
+        status: String
+    ) {
+        savedStateHandle[KEY_BASE_TITLE] = title
+        savedStateHandle[KEY_BASE_DESCRIPTION] = description
+        savedStateHandle[KEY_BASE_PRIORITY] = priority
+        savedStateHandle[KEY_BASE_STATUS] = status
     }
 
     private fun String.toPriority(): IssuePriority =
@@ -251,13 +281,6 @@ class IssueEditorViewModel(
         val status: IssueStatus
     )
 
-    private data class FormSnapshot(
-        val title: String,
-        val description: String,
-        val priority: IssuePriority,
-        val status: IssueStatus
-    )
-
     companion object {
         private const val KEY_TITLE = "title"
         private const val KEY_DESCRIPTION = "description"
@@ -266,5 +289,10 @@ class IssueEditorViewModel(
         private const val KEY_IS_EDIT = "isEdit"
         private const val KEY_ISSUE_ID = "issueId"
         private const val KEY_DRAFT_ID = "draftClientIssueId"
+        private const val KEY_INITIALIZED_ISSUE_ID = "initializedIssueId"
+        private const val KEY_BASE_TITLE = "baseTitle"
+        private const val KEY_BASE_DESCRIPTION = "baseDescription"
+        private const val KEY_BASE_PRIORITY = "basePriority"
+        private const val KEY_BASE_STATUS = "baseStatus"
     }
 }

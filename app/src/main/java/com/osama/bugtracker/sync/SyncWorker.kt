@@ -32,13 +32,10 @@ class SyncWorker(
 
         val report = repository.syncOnce(forcePull = forcePull)
 
-        // Re-query before finishing so writes arriving during this run are not silently lost.
-        val moreWork = repository.hasEligiblePending()
-        return if (report.hasEligibleTransientFailures || moreWork) {
-            Result.retry()
-        } else {
-            Result.success()
-        }
+        // Re-query Room so writes arriving during the run are not silently lost. Only retry when a
+        // retryable issue genuinely remains; exhausted issues stay in Room for manual retry.
+        val moreWork = report.retryableRemaining || repository.hasEligiblePending()
+        return if (moreWork) Result.retry() else Result.success()
     }
 
     companion object {
