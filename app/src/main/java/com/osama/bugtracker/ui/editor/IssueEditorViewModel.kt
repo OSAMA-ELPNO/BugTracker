@@ -31,7 +31,7 @@ data class EditorUiState(
     val description: String = "",
     val priority: IssuePriority = IssuePriority.MEDIUM,
     val status: IssueStatus = IssueStatus.OPEN,
-    val titleError: String? = null,
+    @androidx.annotation.StringRes val titleError: Int? = null,
     val isSubmitting: Boolean = false,
     val isEditMode: Boolean = false
 )
@@ -74,7 +74,7 @@ class IssueEditorViewModel(
         KEY_BASE_STATUS, IssueStatus.OPEN.name
     )
 
-    private val titleError = MutableStateFlow<String?>(null)
+    private val titleError = MutableStateFlow<Int?>(null)
     private val isSubmitting = MutableStateFlow(false)
     private val eventChannel = Channel<EditorEvent>(Channel.BUFFERED)
 
@@ -188,11 +188,11 @@ class IssueEditorViewModel(
     fun validate(): Boolean {
         val title = savedStateHandle.get<String>(KEY_TITLE).orEmpty().trim()
         if (title.isEmpty()) {
-            titleError.value = "Title is required"
+            titleError.value = com.osama.bugtracker.R.string.validation_title_required
             return false
         }
         if (title.length > 100) {
-            titleError.value = "Title must be 100 characters or fewer"
+            titleError.value = com.osama.bugtracker.R.string.validation_title_too_long
             return false
         }
         titleError.value = null

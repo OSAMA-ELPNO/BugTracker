@@ -147,7 +147,13 @@ fun IssueDetailScreen(
                 }
             }
 
-            TextButton(onClick = { deleteDialogOpen = true }, modifier = Modifier.padding(start = 16.dp, top = 24.dp)) {
+            Button(
+                onClick = { deleteDialogOpen = true },
+                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error
+                ),
+                modifier = Modifier.padding(start = 16.dp, top = 24.dp)
+            ) {
                 Text(text = stringResource(R.string.action_delete))
             }
 

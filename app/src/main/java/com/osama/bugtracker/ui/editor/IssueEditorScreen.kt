@@ -2,7 +2,7 @@
  * Bug Tracker App - Assignment Activity Unit 3
  *
  * File: IssueEditorScreen.kt
- * Purpose: A reusable issue editor screen with lifecycle-safe form state and unsaved-change protection.
+ * Purpose: A reusable issue editor screen with dropdown selection and unsaved-change protection.
  * Author: Osama Anwar Mohsen
  */
 
@@ -15,21 +15,28 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -65,7 +72,9 @@ fun IssueEditorScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val isDirty by viewModel.hasUnsavedChanges.collectAsStateWithLifecycle()
     var discardDialogOpen by remember { mutableStateOf(false) }
-    val snackbarHostState = remember { androidx.compose.material3.SnackbarHostState() }
+    var priorityExpanded by remember { mutableStateOf(false) }
+    var statusExpanded by remember { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
     val appContext = LocalContext.current
 
     LaunchedEffect(issueId) {
@@ -84,16 +93,10 @@ fun IssueEditorScreen(
     }
 
     fun requestBack() {
-        if (isDirty) {
-            discardDialogOpen = true
-        } else {
-            navController.popBackStack()
-        }
+        if (isDirty) discardDialogOpen = true else navController.popBackStack()
     }
 
-    BackHandler(enabled = true) {
-        requestBack()
-    }
+    BackHandler(enabled = true) { requestBack() }
 
     val title = if (uiState.isEditMode) {
         stringResource(R.string.editor_title_edit)
@@ -120,7 +123,12 @@ fun IssueEditorScreen(
                 }
             )
 
-            Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 24.dp)
+            ) {
                 Text(text = stringResource(R.string.field_title), style = T.Label)
                 OutlinedTextField(
                     value = uiState.title,
@@ -132,7 +140,7 @@ fun IssueEditorScreen(
                 )
                 uiState.titleError?.let { error ->
                     Text(
-                        text = error,
+                        text = appContext.getString(error),
                         style = T.BodySmall,
                         color = C.SyncFailed,
                         modifier = Modifier.padding(bottom = 8.dp)
@@ -148,48 +156,49 @@ fun IssueEditorScreen(
                     value = uiState.description,
                     onValueChange = { viewModel.setDescription(it) },
                     label = { Text(text = stringResource(R.string.field_description_hint)) },
+                    minLines = 3,
                     enabled = !uiState.isSubmitting,
                     modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)
                 )
 
-                SelectorRow(
-                    label = stringResource(R.string.field_priority),
-                    value = priorityLabel(uiState.priority),
+                PrioritySelector(
+                    priority = uiState.priority,
+                    expanded = priorityExpanded,
+                    onExpandedChange = { priorityExpanded = it },
                     enabled = !uiState.isSubmitting,
-                    onNext = {
-                        val values = IssuePriority.entries
-                        val next = (values.indexOf(uiState.priority) + 1) % values.size
-                        viewModel.setPriority(values[next])
-                    }
+                    onSelect = { viewModel.setPriority(it) }
                 )
 
                 if (uiState.isEditMode) {
-                    SelectorRow(
-                        label = stringResource(R.string.field_status),
-                        value = statusLabel(uiState.status),
+                    StatusSelector(
+                        status = uiState.status,
+                        expanded = statusExpanded,
+                        onExpandedChange = { statusExpanded = it },
                         enabled = !uiState.isSubmitting,
-                        onNext = {
-                            val values = IssueStatus.entries
-                            val next = (values.indexOf(uiState.status) + 1) % values.size
-                            viewModel.setStatus(values[next])
-                        }
+                        onSelect = { viewModel.setStatus(it) }
                     )
                 }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
-                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End,
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TextButton(onClick = { requestBack() }) {
+                    OutlinedButton(
+                        onClick = { requestBack() },
+                        enabled = !uiState.isSubmitting,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Text(text = stringResource(R.string.button_cancel))
                     }
                     Button(
                         onClick = { viewModel.save() },
                         enabled = uiState.title.trim().isNotEmpty() && !uiState.isSubmitting,
-                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                            containerColor = C.AccentWarmAmber
-                        )
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = C.AccentWarmAmber,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.weight(1f)
                     ) {
                         if (uiState.isSubmitting) {
                             CircularProgressIndicator(
@@ -211,15 +220,17 @@ fun IssueEditorScreen(
             title = { Text(text = stringResource(R.string.discard_title)) },
             text = { Text(text = stringResource(R.string.discard_message)) },
             confirmButton = {
-                Button(onClick = {
-                    discardDialogOpen = false
-                    navController.popBackStack()
-                }) {
+                Button(
+                    onClick = { discardDialogOpen = false; navController.popBackStack() },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
                     Text(text = stringResource(R.string.discard_confirm))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { discardDialogOpen = false }) {
+                OutlinedButton(onClick = { discardDialogOpen = false }) {
                     Text(text = stringResource(R.string.button_cancel))
                 }
             }
@@ -228,23 +239,97 @@ fun IssueEditorScreen(
 }
 
 /**
- * A label and value with a button that cycles to the next option.
+ * Dropdown selector for issue priority.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SelectorRow(
-    label: String,
-    value: String,
+private fun PrioritySelector(
+    priority: IssuePriority,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
     enabled: Boolean,
-    onNext: () -> Unit
+    onSelect: (IssuePriority) -> Unit
 ) {
-    Text(text = label, style = T.Label, modifier = Modifier.padding(bottom = 4.dp))
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Text(text = stringResource(R.string.field_priority), style = T.Label)
+    ExposedDropdownMenuBox(
+        expanded = expanded,
+        onExpandedChange = { if (enabled) onExpandedChange(it) },
+        modifier = Modifier.padding(bottom = 16.dp)
     ) {
-        Text(text = value, style = T.BodyMedium, modifier = Modifier.weight(1f))
-        Button(onClick = onNext, enabled = enabled) {
-            Text(text = stringResource(R.string.action_change_status))
+        OutlinedTextField(
+            value = priorityLabel(priority),
+            onValueChange = {},
+            readOnly = true,
+            enabled = enabled,
+            label = { Text(text = stringResource(R.string.field_priority)) },
+            trailingIcon = {
+                ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled)
+        )
+        ExposedDropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandedChange(false) }
+        ) {
+            IssuePriority.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(text = priorityLabel(option)) },
+                    onClick = {
+                        onSelect(option)
+                        onExpandedChange(false)
+                    }
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Dropdown selector for issue status.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StatusSelector(
+    status: IssueStatus,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    enabled: Boolean,
+    onSelect: (IssueStatus) -> Unit
+) {
+    Text(text = stringResource(R.string.field_status), style = T.Label)
+    ExposedDropdownMenuBox(
+        expanded = expanded,
+        onExpandedChange = { if (enabled) onExpandedChange(it) },
+        modifier = Modifier.padding(bottom = 16.dp)
+    ) {
+        OutlinedTextField(
+            value = statusLabel(status),
+            onValueChange = {},
+            readOnly = true,
+            enabled = enabled,
+            label = { Text(text = stringResource(R.string.field_status)) },
+            trailingIcon = {
+                ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .menuAnchor(MenuAnchorType.PrimaryNotEditable, enabled)
+        )
+        ExposedDropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { onExpandedChange(false) }
+        ) {
+            IssueStatus.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(text = statusLabel(option)) },
+                    onClick = {
+                        onSelect(option)
+                        onExpandedChange(false)
+                    }
+                )
+            }
         }
     }
 }
