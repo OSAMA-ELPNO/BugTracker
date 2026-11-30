@@ -11,6 +11,8 @@ package com.osama.bugtracker
 import android.app.Application
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.createSavedStateHandle
+import androidx.lifecycle.viewmodel.CreationExtras
 import com.osama.bugtracker.data.repository.IssueRepository
 import com.osama.bugtracker.sync.NetworkMonitor
 import com.osama.bugtracker.sync.SyncScheduler
@@ -45,7 +47,7 @@ class BugTrackerApp : Application() {
 
     /** Simple ViewModel factory that supplies the repository to each ViewModel. */
     val viewModelFactory: ViewModelProvider.Factory by lazy {
-        IssueViewModelFactory(repository)
+        IssueViewModelFactory(repository, syncScheduler, networkMonitor)
     }
 
     override fun onCreate() {
@@ -56,17 +58,24 @@ class BugTrackerApp : Application() {
     /**
      * Simple ViewModel factory for this assignment.
      */
-    private class IssueViewModelFactory(private val repository: IssueRepository) :
-        ViewModelProvider.Factory {
+    private class IssueViewModelFactory(
+        private val repository: IssueRepository,
+        private val scheduler: SyncScheduler,
+        private val monitor: NetworkMonitor
+    ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+        override fun <T : ViewModel> create(
+            modelClass: Class<T>,
+            extras: CreationExtras
+        ): T {
+            val handle = extras.createSavedStateHandle()
             return when {
                 modelClass.isAssignableFrom(IssueListViewModel::class.java) ->
-                    IssueListViewModel(repository) as T
+                    IssueListViewModel(handle, repository, scheduler, monitor) as T
                 modelClass.isAssignableFrom(IssueDetailViewModel::class.java) ->
                     IssueDetailViewModel(repository) as T
                 modelClass.isAssignableFrom(IssueEditorViewModel::class.java) ->
-                    IssueEditorViewModel(repository) as T
+                    IssueEditorViewModel(handle, repository) as T
                 else -> throw IllegalArgumentException("Unknown ViewModel class: $modelClass")
             }
         }

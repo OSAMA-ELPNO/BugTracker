@@ -73,6 +73,17 @@
     <string name="validation_title_required">Title is required</string>
     <string name="validation_title_too_long">Title must be 100 characters or fewer</string>
 
+    <!-- Unsaved changes -->
+    <string name="discard_title">Discard changes?</string>
+    <string name="discard_message">Your unsaved changes will be lost. Discard them?</string>
+    <string name="discard_confirm">Discard</string>
+
+    <!-- User feedback -->
+    <string name="message_saved_offline">Saved offline. Your changes will sync when you are back online.</string>
+    <string name="message_save_failed">Could not save the issue. Please try again.</string>
+    <string name="message_sync_failed">Sync failed. Please try again.</string>
+    <string name="message_sync_complete">Sync complete.</string>
+
     <!-- Sync -->
     <string name="sync_started">Synchronizing issues...</string>
     <string name="sync_completed">Synchronization completed.</string>

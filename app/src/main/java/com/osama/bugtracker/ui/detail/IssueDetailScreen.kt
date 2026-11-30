@@ -68,6 +68,12 @@ fun IssueDetailScreen(
         viewModel.attach(issueId)
     }
 
+    LaunchedEffect(uiState.issueMissing) {
+        if (uiState.issueMissing) {
+            navController.popBackStack()
+        }
+    }
+
     val issue = uiState.issue
 
     if (issue == null) {

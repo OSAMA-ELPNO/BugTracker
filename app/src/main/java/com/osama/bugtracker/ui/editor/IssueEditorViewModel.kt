@@ -2,118 +2,269 @@
  * Bug Tracker App - Assignment Activity Unit 3
  *
  * File: IssueEditorViewModel.kt
- * Purpose: Manages issue editor form state, validation, and save/cancel for create and edit modes.
+ * Purpose: Manages lifecycle-safe editor form state, validation, and single-submit save behaviour.
  * Author: Osama Anwar Mohsen
  */
 
 package com.osama.bugtracker.ui.editor
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.osama.bugtracker.data.local.IssueEntity
 import com.osama.bugtracker.data.local.IssuePriority
 import com.osama.bugtracker.data.local.IssueStatus
 import com.osama.bugtracker.data.repository.IssueRepository
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.util.UUID
 
 /**
- * UI state for the issue editor screen.
+ * Immutable editor form state.
  */
 data class EditorUiState(
     val title: String = "",
     val description: String = "",
     val priority: IssuePriority = IssuePriority.MEDIUM,
     val status: IssueStatus = IssueStatus.OPEN,
-    val titleError: String? = null
+    val titleError: String? = null,
+    val isSubmitting: Boolean = false,
+    val isEditMode: Boolean = false
 )
 
 /**
- * ViewModel for the issue editor screen, reusable for both creation and editing.
- *
- * Provides form state, inline validation (required title, max 100 characters), and duplicate
- * submission protection via a save-in-progress flag.
+ * One-shot editor events.
  */
-class IssueEditorViewModel(private val repository: IssueRepository) : ViewModel() {
+sealed interface EditorEvent {
+    object Saved : EditorEvent
+    object SaveFailed : EditorEvent
+}
 
-    private val _uiState = MutableStateFlow(EditorUiState())
-    val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
+/**
+ * ViewModel for the issue editor, reusable for creation and editing.
+ *
+ * Form values live in [SavedStateHandle] so they survive supported recreation. A stable draft
+ * identifier is generated once and reused for repeated save attempts.
+ */
+class IssueEditorViewModel(
+    private val savedStateHandle: SavedStateHandle,
+    private val repository: IssueRepository
+) : ViewModel() {
 
-    private var issueId: Long? = null
-    private var isEdit = false
-    private var saving = false
+    private val titleFlow = savedStateHandle.getStateFlow(KEY_TITLE, "")
+    private val descriptionFlow = savedStateHandle.getStateFlow(KEY_DESCRIPTION, "")
+    private val priorityFlow = savedStateHandle.getStateFlow(
+        KEY_PRIORITY, IssuePriority.MEDIUM.name
+    )
+    private val statusFlow = savedStateHandle.getStateFlow(
+        KEY_STATUS, IssueStatus.OPEN.name
+    )
+    private val isEditFlow = savedStateHandle.getStateFlow(KEY_IS_EDIT, false)
 
-    val isEditMode: Boolean
-        get() = isEdit
+    private val titleError = MutableStateFlow<String?>(null)
+    private val isSubmitting = MutableStateFlow(false)
+    private val savedSnapshot = MutableStateFlow<FormSnapshot?>(null)
+    private val eventChannel = Channel<EditorEvent>(Channel.BUFFERED)
 
+    val events = eventChannel.receiveAsFlow()
+
+    private val formFlow = combine(
+        titleFlow, descriptionFlow, priorityFlow, statusFlow
+    ) { title, description, priority, status ->
+        FormValues(title, description, priority.toPriority(), status.toStatus())
+    }
+
+    val uiState: StateFlow<EditorUiState> = combine(
+        formFlow, isEditFlow, titleError, isSubmitting
+    ) { form, isEdit, error, submitting ->
+        EditorUiState(
+            title = form.title,
+            description = form.description,
+            priority = form.priority,
+            status = form.status,
+            titleError = error,
+            isSubmitting = submitting,
+            isEditMode = isEdit
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000),
+        initialValue = EditorUiState()
+    )
+
+    val hasUnsavedChanges: StateFlow<Boolean> = combine(
+        formFlow, savedSnapshot
+    ) { form, snapshot ->
+        snapshot != null && snapshot != FormSnapshot(
+            form.title, form.description, form.priority, form.status
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = kotlinx.coroutines.flow.SharingStarted.WhileSubscribed(5000),
+        initialValue = false
+    )
+
+    init {
+        if (savedStateHandle.get<String>(KEY_DRAFT_ID) == null) {
+            savedStateHandle[KEY_DRAFT_ID] = UUID.randomUUID().toString()
+        }
+    }
+
+    /**
+     * Attaches the editor mode and loads an existing issue when editing.
+     */
     fun attach(issueId: Long?) {
-        this.issueId = issueId
-        isEdit = issueId != null
-        val idToLoad = issueId
-        if (isEdit && idToLoad != null) {
+        if (issueId != null) {
+            savedStateHandle[KEY_IS_EDIT] = true
+            savedStateHandle[KEY_ISSUE_ID] = issueId
             viewModelScope.launch {
-                val issue = repository.getIssue(idToLoad)
+                val issue = repository.getIssue(issueId)
                 if (issue != null) {
-                    _uiState.value = _uiState.value.copy(
-                        title = issue.title,
-                        description = issue.description,
-                        priority = issue.priority,
-                        status = issue.status
+                    setFormValues(
+                        issue.title,
+                        issue.description,
+                        issue.priority.name,
+                        issue.status.name
+                    )
+                    savedSnapshot.value = FormSnapshot(
+                        issue.title, issue.description, issue.priority, issue.status
                     )
                 }
             }
+        } else {
+            savedStateHandle[KEY_IS_EDIT] = false
+            savedStateHandle[KEY_ISSUE_ID] = null
+            val title = savedStateHandle.get<String>(KEY_TITLE).orEmpty()
+            val description = savedStateHandle.get<String>(KEY_DESCRIPTION).orEmpty()
+            val priority = savedStateHandle.get<String>(KEY_PRIORITY) ?: IssuePriority.MEDIUM.name
+            val status = savedStateHandle.get<String>(KEY_STATUS) ?: IssueStatus.OPEN.name
+            savedSnapshot.value = FormSnapshot(
+                title, description, priority.toPriority(), status.toStatus()
+            )
         }
     }
 
     fun setTitle(title: String) {
-        _uiState.value = _uiState.value.copy(title = title, titleError = null)
+        savedStateHandle[KEY_TITLE] = title
+        titleError.value = null
     }
 
     fun setDescription(description: String) {
-        _uiState.value = _uiState.value.copy(description = description)
+        savedStateHandle[KEY_DESCRIPTION] = description
     }
 
     fun setPriority(priority: IssuePriority) {
-        _uiState.value = _uiState.value.copy(priority = priority)
+        savedStateHandle[KEY_PRIORITY] = priority.name
     }
 
     fun setStatus(status: IssueStatus) {
-        _uiState.value = _uiState.value.copy(status = status)
+        savedStateHandle[KEY_STATUS] = status.name
     }
 
     /**
      * Validates the form. Returns true when the title is non-empty and within 100 characters.
      */
     fun validate(): Boolean {
-        val title = uiState.value.title.trim()
+        val title = savedStateHandle.get<String>(KEY_TITLE).orEmpty().trim()
         if (title.isEmpty()) {
-            _uiState.value = _uiState.value.copy(titleError = "Title is required")
+            titleError.value = "Title is required"
             return false
         }
         if (title.length > 100) {
-            _uiState.value = _uiState.value.copy(titleError = "Title must be 100 characters or fewer")
+            titleError.value = "Title must be 100 characters or fewer"
             return false
         }
-        _uiState.value = _uiState.value.copy(titleError = null)
+        titleError.value = null
         return true
     }
 
-    fun save() = viewModelScope.launch {
-        if (saving) return@launch // Duplicate-submission protection
-        if (!validate()) return@launch
-        saving = true
-        try {
-            val current = uiState.value
-            val title = current.title.trim()
-            if (isEdit) {
-                issueId?.let { repository.updateIssue(it, title, current.description, current.priority) }
-            } else {
-                repository.createIssue(title, current.description, current.priority, current.status)
+    /**
+     * Saves the issue once. Additional taps while submitting are ignored.
+     */
+    fun save() {
+        if (isSubmitting.value) return
+        if (!validate()) return
+        isSubmitting.value = true
+        viewModelScope.launch {
+            try {
+                val title = savedStateHandle.get<String>(KEY_TITLE).orEmpty().trim()
+                val description = savedStateHandle.get<String>(KEY_DESCRIPTION).orEmpty()
+                val priority = savedStateHandle.get<String>(KEY_PRIORITY).orEmpty().toPriority()
+                val status = savedStateHandle.get<String>(KEY_STATUS).orEmpty().toStatus()
+
+                if (uiState.value.isEditMode) {
+                    savedStateHandle.get<Long>(KEY_ISSUE_ID)?.let { id ->
+                        repository.updateIssue(id, title, description, priority)
+                    }
+                } else {
+                    val draftId = savedStateHandle.get<String>(KEY_DRAFT_ID)!!
+                    repository.createIssue(title, description, priority, status, draftId)
+                }
+
+                markClean()
+                eventChannel.send(EditorEvent.Saved)
+            } catch (_: Exception) {
+                eventChannel.send(EditorEvent.SaveFailed)
+            } finally {
+                isSubmitting.value = false
             }
-        } finally {
-            saving = false
         }
+    }
+
+    private fun setFormValues(
+        title: String,
+        description: String,
+        priority: String,
+        status: String
+    ) {
+        savedStateHandle[KEY_TITLE] = title
+        savedStateHandle[KEY_DESCRIPTION] = description
+        savedStateHandle[KEY_PRIORITY] = priority
+        savedStateHandle[KEY_STATUS] = status
+    }
+
+    private fun markClean() {
+        val title = savedStateHandle.get<String>(KEY_TITLE).orEmpty()
+        val description = savedStateHandle.get<String>(KEY_DESCRIPTION).orEmpty()
+        val priority = savedStateHandle.get<String>(KEY_PRIORITY).orEmpty().toPriority()
+        val status = savedStateHandle.get<String>(KEY_STATUS).orEmpty().toStatus()
+        savedSnapshot.value = FormSnapshot(title, description, priority, status)
+        if (!uiState.value.isEditMode) {
+            savedStateHandle[KEY_DRAFT_ID] = UUID.randomUUID().toString()
+        }
+    }
+
+    private fun String.toPriority(): IssuePriority =
+        runCatching { IssuePriority.valueOf(this) }.getOrDefault(IssuePriority.MEDIUM)
+
+    private fun String.toStatus(): IssueStatus =
+        runCatching { IssueStatus.valueOf(this) }.getOrDefault(IssueStatus.OPEN)
+
+    private data class FormValues(
+        val title: String,
+        val description: String,
+        val priority: IssuePriority,
+        val status: IssueStatus
+    )
+
+    private data class FormSnapshot(
+        val title: String,
+        val description: String,
+        val priority: IssuePriority,
+        val status: IssueStatus
+    )
+
+    companion object {
+        private const val KEY_TITLE = "title"
+        private const val KEY_DESCRIPTION = "description"
+        private const val KEY_PRIORITY = "priority"
+        private const val KEY_STATUS = "status"
+        private const val KEY_IS_EDIT = "isEdit"
+        private const val KEY_ISSUE_ID = "issueId"
+        private const val KEY_DRAFT_ID = "draftClientIssueId"
     }
 }

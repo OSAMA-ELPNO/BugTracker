@@ -2,22 +2,28 @@
  * Bug Tracker App - Assignment Activity Unit 3
  *
  * File: IssueListViewModel.kt
- * Purpose: Prepares issue list data for the UI, combining Room observations with search and status filtering.
+ * Purpose: Prepares reactive issue list state, sync status, and user events for the list screen.
  * Author: Osama Anwar Mohsen
  */
 
 package com.osama.bugtracker.ui.list
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.osama.bugtracker.data.local.IssueEntity
 import com.osama.bugtracker.data.local.IssuePriority
 import com.osama.bugtracker.data.local.IssueStatus
 import com.osama.bugtracker.data.repository.IssueRepository
-import com.osama.bugtracker.data.repository.SyncResult
-import kotlinx.coroutines.flow.MutableStateFlow
+import com.osama.bugtracker.sync.NetworkMonitor
+import com.osama.bugtracker.sync.SyncScheduler
+import com.osama.bugtracker.sync.SyncWorker
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
@@ -27,52 +33,84 @@ data class IssueListUiState(
     val issues: List<IssueEntity> = emptyList(),
     val query: String = "",
     val filter: IssueStatus? = null,
-    val syncMessage: String? = null
+    val pendingCount: Int = 0,
+    val failedCount: Int = 0,
+    val isOnline: Boolean = true,
+    val isSyncing: Boolean = false
 )
+
+/**
+ * One-shot messages for the list screen.
+ */
+sealed interface ListEvent {
+    data class Message(val resId: Int) : ListEvent
+}
 
 /**
  * ViewModel for the issue list screen.
  *
- * Reactively observes issues from Room and applies search and status filter in the ViewModel,
- * keeping the list reactive without hardcoded records.
+ * Search text and filter live in [SavedStateHandle]. Counts and sync activity come from real
+ * Room and WorkManager state.
  */
-class IssueListViewModel(private val repository: IssueRepository) : ViewModel() {
+class IssueListViewModel(
+    private val savedStateHandle: SavedStateHandle,
+    private val repository: IssueRepository,
+    private val scheduler: SyncScheduler,
+    networkMonitor: NetworkMonitor
+) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(IssueListUiState())
-    val uiState: StateFlow<IssueListUiState> = _uiState.asStateFlow()
+    private val queryFlow = savedStateHandle.getStateFlow(KEY_QUERY, "")
+    private val filterFlow = savedStateHandle.getStateFlow(KEY_FILTER, "")
 
-    private var issues: List<IssueEntity> = emptyList()
-    private var query: String = ""
-    private var filter: IssueStatus? = null
+    private val eventChannel = Channel<ListEvent>(Channel.BUFFERED)
+    val events = eventChannel.receiveAsFlow()
 
-    init {
-        viewModelScope.launch {
-            repository.observeIssues().collect { list ->
-                issues = list
-                refresh()
-            }
-        }
-    }
-
-    private fun refresh() {
-        val filtered = issues.filter { issue ->
+    private val visibleIssuesFlow = combine(
+        repository.observeIssues(), queryFlow, filterFlow
+    ) { issues, query, filterName ->
+        val filter = runCatching { IssueStatus.valueOf(filterName) }.getOrNull()
+        val visible = issues.filter { issue ->
             val matchesQuery = query.isEmpty() ||
                 issue.title.contains(query, ignoreCase = true) ||
                 issue.description.contains(query, ignoreCase = true)
-            val matchesFilter = filter == null || issue.status == filter
-            matchesQuery && matchesFilter
+            matchesQuery && (filter == null || issue.status == filter)
         }
-        _uiState.value = _uiState.value.copy(issues = filtered, query = query, filter = filter)
+        VisibleIssues(visible, query, filter)
     }
 
-    fun setQuery(newQuery: String) {
-        query = newQuery
-        refresh()
+    private val statusFlow = combine(
+        repository.observePendingCount(),
+        repository.observeFailedCount(),
+        networkMonitor.isOnline,
+        scheduler.observeWork()
+    ) { pending, failed, online, workInfos ->
+        SyncStatus(pending, failed, online, workInfos.any { it.state.isRunning() })
     }
 
-    fun setFilter(newFilter: IssueStatus?) {
-        filter = newFilter
-        refresh()
+    val uiState: StateFlow<IssueListUiState> = combine(
+        visibleIssuesFlow, statusFlow
+    ) { visible, status ->
+        IssueListUiState(
+            issues = visible.issues,
+            query = visible.query,
+            filter = visible.filter,
+            pendingCount = status.pending,
+            failedCount = status.failed,
+            isOnline = status.online,
+            isSyncing = status.syncing
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = IssueListUiState()
+    )
+
+    fun setQuery(value: String) {
+        savedStateHandle[KEY_QUERY] = value
+    }
+
+    fun setFilter(status: IssueStatus?) {
+        savedStateHandle[KEY_FILTER] = status?.name.orEmpty()
     }
 
     fun createIssue(
@@ -82,7 +120,7 @@ class IssueListViewModel(private val repository: IssueRepository) : ViewModel() 
         status: IssueStatus
     ) = viewModelScope.launch {
         repository.createIssue(title, description, priority, status)
-        _uiState.value = _uiState.value.copy(syncMessage = null)
+        eventChannel.send(ListEvent.Message(com.osama.bugtracker.R.string.message_saved_offline))
     }
 
     fun deleteIssue(issueId: Long) = viewModelScope.launch {
@@ -93,13 +131,36 @@ class IssueListViewModel(private val repository: IssueRepository) : ViewModel() 
         repository.changeStatus(issueId, status)
     }
 
-    fun sync() = viewModelScope.launch {
-        val result = repository.sync()
-        _uiState.value = _uiState.value.copy(
-            syncMessage = when (result) {
-                is SyncResult.Success -> "Synchronization completed."
-                is SyncResult.Failed -> "Synchronization failed: ${result.message}"
-            }
-        )
+    /** Requests a real manual pull through WorkManager. */
+    fun sync() {
+        scheduler.requestSync(forcePull = true)
+    }
+
+    /** Resets failed issues and enqueues an explicit retry. */
+    fun retryFailed() {
+        scheduler.retryNow()
+    }
+
+    private fun androidx.work.WorkInfo.State.isRunning() =
+        this == androidx.work.WorkInfo.State.RUNNING ||
+            this == androidx.work.WorkInfo.State.ENQUEUED ||
+            this == androidx.work.WorkInfo.State.BLOCKED
+
+    private data class VisibleIssues(
+        val issues: List<IssueEntity>,
+        val query: String,
+        val filter: IssueStatus?
+    )
+
+    private data class SyncStatus(
+        val pending: Int,
+        val failed: Int,
+        val online: Boolean,
+        val syncing: Boolean
+    )
+
+    companion object {
+        private const val KEY_QUERY = "query"
+        private const val KEY_FILTER = "filter"
     }
 }

@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
  */
 data class IssueDetailUiState(
     val issue: IssueEntity? = null,
+    val issueMissing: Boolean = false,
     val syncMessage: String? = null
 )
 
@@ -44,7 +45,11 @@ class IssueDetailViewModel(private val repository: IssueRepository) : ViewModel(
         this.issueId = issueId
         viewModelScope.launch {
             repository.observeIssue(issueId).collect { list ->
-                _uiState.value = _uiState.value.copy(issue = list.firstOrNull())
+                val found = list.firstOrNull()
+                _uiState.value = _uiState.value.copy(
+                    issue = found,
+                    issueMissing = found == null
+                )
             }
         }
     }
