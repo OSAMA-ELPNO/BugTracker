@@ -34,13 +34,17 @@ class SyncWorker(
 
         // Re-query Room so writes arriving during the run are not silently lost. Only retry when a
         // retryable issue genuinely remains; exhausted issues stay in Room for manual retry.
-        val moreWork = report.retryableRemaining || repository.hasEligiblePending()
-        return if (moreWork) Result.retry() else Result.success()
+        val issueRetry = report.retryableRemaining || repository.hasEligiblePending()
+        val pullRetry = report.pullRetryable && runAttemptCount < MAX_PULL_ATTEMPTS
+        return if (issueRetry || pullRetry) Result.retry() else Result.success()
     }
 
     companion object {
         /** Maximum automatic attempts for a single issue. */
         const val MAX_ATTEMPTS_PER_ISSUE: Int = IssueRepository.MAX_ATTEMPTS_PER_ISSUE
+
+        /** Bounded retry limit for a failed remote pull. */
+        const val MAX_PULL_ATTEMPTS = 5
 
         /** Initial delay for exponential backoff. */
         const val BACKOFF_INITIAL_SECONDS: Long = 15
