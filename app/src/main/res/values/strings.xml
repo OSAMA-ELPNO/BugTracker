@@ -80,8 +80,6 @@
     <!-- Sync status bar -->
     <string name="status_offline">You\'re offline. Changes are saved locally.</string>
     <string name="status_all_synced">All changes synced</string>
-    <string name="status_pending_count">%1$d pending</string>
-    <string name="status_failed_count">%1$d failed - tap to retry</string>
     <string name="retry_action">Retry</string>
 
     <!-- Friendly error categories -->

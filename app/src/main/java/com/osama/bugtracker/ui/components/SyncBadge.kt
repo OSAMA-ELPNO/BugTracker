@@ -34,8 +34,8 @@ import com.osama.bugtracker.R
 @Composable
 fun SyncBadge(
     syncState: SyncState,
-    hasError: Boolean = false,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    hasError: Boolean = false
 ) {
     val (color, label) = when {
         hasError && syncState != SyncState.SYNCED ->

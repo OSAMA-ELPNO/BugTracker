@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <plurals name="status_pending_count">
+        <item quantity="one">%d pending</item>
+        <item quantity="other">%d pending</item>
+    </plurals>
+    <plurals name="status_failed_count">
+        <item quantity="one">%d failed - tap to retry</item>
+        <item quantity="other">%d failed - tap to retry</item>
+    </plurals>
+</resources>
