@@ -129,6 +129,8 @@ fun IssueListScreen(
                 pendingCount = uiState.pendingCount,
                 failedCount = uiState.failedCount,
                 isSyncing = uiState.isSyncing,
+                isSyncQueued = uiState.isSyncQueued,
+                pullFailed = uiState.pullFailed,
                 onRetry = { viewModel.retryFailed() }
             )
 

@@ -2,17 +2,18 @@
  * Bug Tracker App - Assignment Activity Unit 3
  *
  * File: SyncStatusBar.kt
- * Purpose: Displays real connectivity, pending, failed, and active-sync state with safe user messages.
+ * Purpose: Displays real connectivity, pending, failed, pull, and work state with safe user messages.
  * Author: Osama Anwar Mohsen
  */
 
 package com.osama.bugtracker.ui.components
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -50,17 +51,21 @@ fun SyncStatusBar(
     pendingCount: Int,
     failedCount: Int,
     isSyncing: Boolean,
+    isSyncQueued: Boolean,
+    pullFailed: Boolean,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val background = when {
-        !isOnline -> MaterialTheme.colorScheme.errorContainer
-        failedCount > 0 -> MaterialTheme.colorScheme.errorContainer
-        else -> MaterialTheme.colorScheme.surfaceVariant
+    val alert = !isOnline || failedCount > 0 || pullFailed
+    val background = if (alert) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant
     }
-    val foreground = when {
-        !isOnline || failedCount > 0 -> MaterialTheme.colorScheme.onErrorContainer
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    val foreground = if (alert) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
     }
 
     Surface(color = background, modifier = modifier.fillMaxWidth()) {
@@ -70,22 +75,24 @@ fun SyncStatusBar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = when {
-                        !isOnline -> stringResource(R.string.status_offline)
-                        failedCount > 0 -> pluralStringResource(
-                            R.plurals.status_failed_count, failedCount, failedCount
-                        )
-                        pendingCount > 0 -> pluralStringResource(
-                            R.plurals.status_pending_count, pendingCount, pendingCount
-                        )
-                        else -> stringResource(R.string.status_all_synced)
-                    },
+                    text = statusText(
+                        isOnline, pendingCount, failedCount, pullFailed, isSyncing, isSyncQueued
+                    ),
                     style = T.BodySmall,
                     color = if (!isOnline) C.SyncFailed else foreground,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable(enabled = failedCount > 0 && isOnline, onClick = onRetry)
+                    modifier = Modifier.weight(1f)
                 )
+                if (failedCount > 0 && isOnline) {
+                    Button(
+                        onClick = onRetry,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error
+                        ),
+                        modifier = Modifier.padding(start = 8.dp)
+                    ) {
+                        Text(text = stringResource(R.string.retry_action), style = T.Label)
+                    }
+                }
             }
             if (isSyncing) {
                 LinearProgressIndicator(
@@ -97,4 +104,29 @@ fun SyncStatusBar(
             }
         }
     }
+}
+
+/**
+ * Derives a single accurate status text from real Room, network, and WorkManager state.
+ */
+@Composable
+private fun statusText(
+    isOnline: Boolean,
+    pendingCount: Int,
+    failedCount: Int,
+    pullFailed: Boolean,
+    isSyncing: Boolean,
+    isSyncQueued: Boolean
+): String = when {
+    !isOnline -> stringResource(R.string.status_offline)
+    failedCount > 0 -> pluralStringResource(
+        R.plurals.status_failed_count, failedCount, failedCount
+    )
+    pullFailed -> stringResource(R.string.message_sync_failed)
+    isSyncing -> stringResource(R.string.sync_started)
+    isSyncQueued -> stringResource(R.string.status_queued)
+    pendingCount > 0 -> pluralStringResource(
+        R.plurals.status_pending_count, pendingCount, pendingCount
+    )
+    else -> stringResource(R.string.status_all_synced)
 }

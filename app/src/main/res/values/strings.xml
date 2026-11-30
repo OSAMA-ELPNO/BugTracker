@@ -68,6 +68,10 @@
     <string name="button_save">Save</string>
     <string name="button_cancel">Cancel</string>
 
+    <!-- Validation -->
+    <string name="validation_title_required">Title is required</string>
+    <string name="validation_title_too_long">Title must be 100 characters or fewer</string>
+
     <!-- Unsaved changes -->
     <string name="discard_title">Discard changes?</string>
     <string name="discard_message">Your unsaved changes will be lost. Discard them?</string>
@@ -76,6 +80,8 @@
     <!-- User feedback -->
     <string name="message_saved_offline">Saved offline. Your changes will sync when you are back online.</string>
     <string name="message_save_failed">Could not save the issue. Please try again.</string>
+    <string name="message_sync_failed">Sync failed. Please try again.</string>
+    <string name="status_queued">Waiting to sync…</string>
 
     <!-- Sync status bar -->
     <string name="status_offline">You\'re offline. Changes are saved locally.</string>

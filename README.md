@@ -11,13 +11,16 @@ It is offline-first: Room is the single source of truth, and a real Retrofit bac
 CRUD. WorkManager performs reliable background synchronization, and Jetpack Compose provides a
 polished Material 3 interface with a deep teal, warm amber, and slate identity.
 
-## Maintenance release v1.2.1
+## Maintenance releases
 
-Version 1.2.1 is a correctness and reliability release on top of v1.2. It fixes remote pull merging,
-preserves uncertain remote-creation state across edits, makes local draft creation idempotent,
-persists edited status, counts and retries pending deletions, protects restored edit drafts, and
-requests an initial deferred sync on startup. It also upgrades Android Gradle Plugin to 8.13.2 for
-official API 36 support and clears all project-owned lint warnings.
+Version 1.2.1 fixed remote pull merging, uncertain remote-creation markers, idempotent local
+creation, edited status persistence, pending-delete counts, draft restoration, startup sync, and
+AGP/API 36 compatibility.
+
+Version 1.2.2 completes bidirectional CRUD by reconciling confirmed remote deletions into Room,
+compares recovered remote content before marking issues synced, bounds uncertain-create attempts,
+serializes synchronization runs with a Mutex, reports pull failures accurately, rethrows coroutine
+cancellation, and refines the editor with dropdown selection and clearer action hierarchy.
 
 ## Technology stack
 
@@ -101,8 +104,14 @@ sync badge, and local pending edits are never overwritten by remote pull data.
 1. A local write persists to Room and requests WorkManager synchronization.
 2. `SyncWorker` runs only with a connected network and processes eligible pending issues.
 3. Creates, updates, and deletes are pushed independently; one failure does not block others.
-4. A remote pull may be requested for refresh.
-5. Results are written back to Room; UI flows reflect the real state.
+4. A remote pull may be requested for refresh. It inserts unknown workspace objects, updates synced
+   issues when the remote timestamp is newer, and removes locally synced issues whose remoteId is
+   absent from the complete verified collection. Pending local records are never overwritten or
+   removed by pull reconciliation.
+5. Sync runs are serialized per process; Room is re-queried after acquiring the lock. Cancellation
+   is rethrown so WorkManager can cooperate. Pull failures are reported and retried at most five
+   times, independently of per-issue attempts.
+6. Results are written back to Room; UI flows reflect the real state.
 
 ## Duplicate recovery limitations
 
@@ -110,7 +119,9 @@ Before the first POST the `remoteCreateMayHaveSucceeded` marker is persisted. If
 uncertain, the app searches the workspace by `clientIssueId` before retrying. If the lookup cannot
 be completed, no blind POST is issued. The public API is shared and does not enforce a unique
 `clientIssueId`, so absolute server-side uniqueness is not guaranteed. A missing record in one list
-response is never treated as a confirmed remote deletion.
+response is never treated as a confirmed remote deletion. Remote deletion reconciliation runs only
+after a successful, complete JSON array response, and recovered objects are compared with local
+content before an issue is marked synced.
 
 ## Automatic retry rules
 
@@ -124,6 +135,16 @@ response is never treated as a confirmed remote deletion.
   deletions. Exhausted issues (including failed deletions) stay in Room and stop automatic retry.
 - A complete lookup is required before recreating a remote record; an incomplete lookup keeps the
   issue pending and does not blindly issue another POST.
+
+## Manual retry behavior
+
+## Testing actually performed
+
+Verification was limited to successful `assembleDebug` and `lintDebug` runs, static code review,
+and inspection of the public API endpoint. No emulator or physical device was attached through
+`adb`, so no runtime CRUD, synchronization, rotation, or lifecycle test was executed. The offline
+create/restart/sync flow, remote deletion reconciliation, uncertain POST recovery, and manual retry
+remain for manual device testing.
 
 ## Manual retry behavior
 
@@ -156,9 +177,9 @@ so polling is avoided and periodic sync runs every 12 hours.
 Branches: `main`, `feature/room-database`, `feature/retrofit-remote`,
 `feature/issue-repository`, `feature/issue-ui`, `hotfix/remote-404-stuck-sync`,
 `feature/sync-retry`, `feature/lifecycle-state`, `feature/ui-polish-and-errors`,
-`release/v1.2`, `fix/final-v1.2.1-correctness`.
+`release/v1.2`, `fix/final-v1.2.1-correctness`, `fix/rubric-level5-final-review`.
 
-Release tags: `v1.0`, `v1.1`, `v1.2`, `v1.2.1`.
+Release tags: `v1.0`, `v1.1`, `v1.2`, `v1.2.1`, `v1.2.2`.
 
 ## Build and run
 
