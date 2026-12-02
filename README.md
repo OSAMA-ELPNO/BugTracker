@@ -22,6 +22,11 @@ compares recovered remote content before marking issues synced, bounds uncertain
 serializes synchronization runs with a Mutex, reports pull failures accurately, rethrows coroutine
 cancellation, and refines the editor with dropdown selection and clearer action hierarchy.
 
+Version 1.2.3 fixes a data-integrity bug: network results are now merged into the current Room
+record inside transactional DAO operations instead of writing pre-request snapshots. Edits made
+while a POST, PUT, recovery, or pull is in flight are preserved, and a delayed response can no
+longer mark newer local content as synchronized or reverse a pending deletion.
+
 ## Technology stack
 
 - Kotlin, Jetpack Compose, Material 3, Navigation Compose.
@@ -179,7 +184,7 @@ Branches: `main`, `feature/room-database`, `feature/retrofit-remote`,
 `feature/sync-retry`, `feature/lifecycle-state`, `feature/ui-polish-and-errors`,
 `release/v1.2`, `fix/final-v1.2.1-correctness`, `fix/rubric-level5-final-review`.
 
-Release tags: `v1.0`, `v1.1`, `v1.2`, `v1.2.1`, `v1.2.2`.
+Release tags: `v1.0`, `v1.1`, `v1.2`, `v1.2.1`, `v1.2.2`, `v1.2.3`.
 
 ## Build and run
 

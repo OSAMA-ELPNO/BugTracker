@@ -11,6 +11,7 @@ package com.osama.bugtracker.data.repository
 import com.osama.bugtracker.data.local.AppDatabase
 import com.osama.bugtracker.data.local.IssueDao
 import com.osama.bugtracker.data.local.IssueEntity
+import com.osama.bugtracker.data.local.MergeResult
 import com.osama.bugtracker.data.local.IssuePriority
 import com.osama.bugtracker.data.local.IssueStatus
 import com.osama.bugtracker.data.local.SyncState
@@ -362,14 +363,8 @@ class IssueRepository private constructor(
         issue: IssueEntity,
         errors: MutableList<String>
     ) {
-        val current = dao.getIssue(issue.id) ?: return
-        val attempts = (current.syncAttempts + 1).coerceAtMost(MAX_ATTEMPTS_PER_ISSUE)
-        dao.updateIssue(
-            current.copy(
-                syncAttempts = attempts,
-                lastSyncError = "Unexpected synchronization error."
-            )
-        )
+        val attempts = (issue.syncAttempts + 1).coerceAtMost(MAX_ATTEMPTS_PER_ISSUE)
+        dao.updateSyncMetadata(issue.id, attempts, "Unexpected synchronization error.", null)
         errors.add("Unexpected synchronization error for '${issue.title}'.")
     }
 
@@ -381,26 +376,14 @@ class IssueRepository private constructor(
         if (issue.remoteCreateMayHaveSucceeded) {
             val recovered = recoverRemoteIdByClientIssueId(issue.clientIssueId)
             if (recovered.found) {
-                val matches = recovered.foundRemote?.let { remoteContentMatches(it, issue) } == true
-                dao.updateIssue(
-                    issue.copy(
-                        remoteId = recovered.remoteId,
-                        syncState = if (matches) SyncState.SYNCED else SyncState.PENDING_UPDATE,
-                        syncAttempts = 0,
-                        lastSyncError = null,
-                        remoteCreateMayHaveSucceeded = false
-                    )
-                )
+                applyRecovered(issue.id, recovered)
                 return null
             }
             if (!recovered.lookupComplete) {
                 // Bounded, recorded failure: no blind POST when state cannot be confirmed.
                 val attempts = (issue.syncAttempts + 1).coerceAtMost(MAX_ATTEMPTS_PER_ISSUE)
-                dao.updateIssue(
-                    issue.copy(
-                        syncAttempts = attempts,
-                        lastSyncError = "Remote state could not be confirmed."
-                    )
+                dao.updateSyncMetadata(
+                    issue.id, attempts, "Remote state could not be confirmed.", null
                 )
                 errors.add("Unable to confirm remote state for issue '${issue.title}'. Keeping pending.")
                 return ErrorCategory.LOOKUP_INCOMPLETE
@@ -415,30 +398,29 @@ class IssueRepository private constructor(
             syncAttempts = nextAttempts,
             lastSyncError = null
         )
-        dao.updateIssue(marking)
+        // Metadata-only write: a concurrent user edit cannot be overwritten before the POST.
+        dao.markCreateAttempt(marking.id, nextAttempts)
 
         val result = sendCreate(marking)
         return when (result) {
             is CreateResult.Success -> {
-                dao.updateIssue(
-                    marking.copy(
-                        remoteId = result.remoteId,
-                        syncState = SyncState.SYNCED,
-                        syncAttempts = 0,
-                        lastSyncError = null,
-                        remoteCreateMayHaveSucceeded = false
-                    )
+                val merge = dao.applyCreateSuccess(
+                    issueId = marking.id,
+                    sentTitle = marking.title,
+                    sentDescription = marking.description,
+                    sentPriority = marking.priority.name,
+                    sentStatus = marking.status.name,
+                    sentUpdatedAt = marking.updatedAt,
+                    remoteId = result.remoteId
                 )
+                if (merge == MergeResult.CHANGED_LOCALLY || merge == MergeResult.DELETED_LOCALLY) {
+                    requestSync()
+                }
                 null
             }
             is CreateResult.Uncertain -> {
                 // Keep the uncertain marker so a future sync can recover via lookup.
-                dao.updateIssue(
-                    marking.copy(
-                        syncAttempts = nextAttempts,
-                        lastSyncError = result.error
-                    )
-                )
+                dao.updateSyncMetadata(marking.id, nextAttempts, result.error, true)
                 errors.add(result.error ?: "Sync failed for '${issue.title}'.")
                 ErrorCategory.UNCERTAIN
             }
@@ -448,12 +430,7 @@ class IssueRepository private constructor(
                 } else {
                     nextAttempts
                 }
-                dao.updateIssue(
-                    marking.copy(
-                        syncAttempts = attempts,
-                        lastSyncError = result.error
-                    )
-                )
+                dao.updateSyncMetadata(marking.id, attempts, result.error, true)
                 errors.add(result.error ?: "Sync failed for '${issue.title}'.")
                 result.category
             }
@@ -469,55 +446,37 @@ class IssueRepository private constructor(
             // A pending update without a confirmed remote record must never report success.
             val recovered = recoverRemoteIdByClientIssueId(issue.clientIssueId)
             if (recovered.found) {
-                val matches = recovered.foundRemote?.let { remoteContentMatches(it, issue) } == true
-                dao.updateIssue(
-                    issue.copy(
-                        remoteId = recovered.remoteId,
-                        syncState = if (matches) SyncState.SYNCED else SyncState.PENDING_UPDATE,
-                        syncAttempts = 0,
-                        lastSyncError = null,
-                        remoteCreateMayHaveSucceeded = false
-                    )
-                )
+                applyRecovered(issue.id, recovered)
                 return null
             }
             if (recovered.lookupComplete) {
-                // No remote record: recreate using the same stable clientIssueId.
-                dao.updateIssue(
-                    issue.copy(
-                        syncState = SyncState.PENDING_CREATE,
-                        syncAttempts = 0,
-                        lastSyncError = null,
-                        remoteCreateMayHaveSucceeded = true
-                    )
-                )
-                return ErrorCategory.TRANSIENT
+                // No remote record: recreate using the same stable clientIssueId, unless deleted.
+                val rows = dao.markForRecreation(issue.id)
+                return if (rows > 0) ErrorCategory.TRANSIENT else null
             }
             val attempts = (issue.syncAttempts + 1).coerceAtMost(MAX_ATTEMPTS_PER_ISSUE)
-            dao.updateIssue(
-                issue.copy(
-                    syncState = SyncState.PENDING_UPDATE,
-                    syncAttempts = attempts,
-                    lastSyncError = "Remote state could not be confirmed."
-                )
+            dao.updateSyncMetadata(
+                issue.id, attempts, "Remote state could not be confirmed.", null
             )
             errors.add("Unable to confirm remote state for '${issue.title}'. Keeping pending.")
             return ErrorCategory.LOOKUP_INCOMPLETE
         }
         val nextAttempts = issue.syncAttempts + 1
         val marking = issue.copy(syncAttempts = nextAttempts, lastSyncError = null)
-        dao.updateIssue(marking)
+        dao.updateSyncMetadata(marking.id, nextAttempts, null, null)
 
         val result = sendUpdate(remoteId, marking)
         return when (result) {
             is UpdateResult.Success -> {
-                dao.updateIssue(
-                    marking.copy(
-                        syncState = SyncState.SYNCED,
-                        syncAttempts = 0,
-                        lastSyncError = null
-                    )
+                val merge = dao.applyUpdateSuccess(
+                    issueId = marking.id,
+                    sentTitle = marking.title,
+                    sentDescription = marking.description,
+                    sentPriority = marking.priority.name,
+                    sentStatus = marking.status.name,
+                    sentUpdatedAt = marking.updatedAt
                 )
+                if (merge == MergeResult.CHANGED_LOCALLY) requestSync()
                 null
             }
             is UpdateResult.Missing -> {
@@ -529,13 +488,7 @@ class IssueRepository private constructor(
                 } else {
                     nextAttempts
                 }
-                dao.updateIssue(
-                    marking.copy(
-                        syncState = SyncState.PENDING_UPDATE,
-                        syncAttempts = attempts,
-                        lastSyncError = result.error
-                    )
-                )
+                dao.updateSyncMetadata(marking.id, attempts, result.error, null)
                 errors.add(result.error ?: "Sync failed for '${issue.title}'.")
                 result.category
             }
@@ -554,54 +507,43 @@ class IssueRepository private constructor(
     ): ErrorCategory? {
         val recovered = recoverRemoteIdByClientIssueId(issue.clientIssueId)
         if (recovered.found) {
-            val matches = recovered.foundRemote?.let { remoteContentMatches(it, issue) } == true
-            dao.updateIssue(
-                issue.copy(
-                    remoteId = recovered.remoteId,
-                    syncState = if (matches) SyncState.SYNCED else SyncState.PENDING_UPDATE,
-                    syncAttempts = 0,
-                    lastSyncError = null,
-                    remoteCreateMayHaveSucceeded = false
-                )
-            )
+            applyRecovered(issue.id, recovered)
             return null
         }
         if (!recovered.lookupComplete) {
             // The public list may be incomplete: no blind recreate.
-            dao.updateIssue(
-                issue.copy(
-                    syncState = SyncState.PENDING_UPDATE,
-                    syncAttempts = MAX_ATTEMPTS_PER_ISSUE,
-                    lastSyncError = "Remote record missing and lookup incomplete."
-                )
+            dao.updateSyncMetadata(
+                issue.id,
+                MAX_ATTEMPTS_PER_ISSUE,
+                "Remote record missing and lookup incomplete.",
+                null
             )
             errors.add("Remote record missing for '${issue.title}' and lookup could not be completed.")
             return ErrorCategory.LOOKUP_INCOMPLETE
         }
 
         // Complete lookup found no matching record: recreate using the same clientIssueId.
-        val creation = sendCreate(issue.copy(remoteCreateMayHaveSucceeded = true))
+        val sent = issue.copy(remoteCreateMayHaveSucceeded = true)
+        val creation = sendCreate(sent)
         return when (creation) {
             is CreateResult.Success -> {
-                dao.updateIssue(
-                    issue.copy(
-                        remoteId = creation.remoteId,
-                        syncState = SyncState.SYNCED,
-                        syncAttempts = 0,
-                        lastSyncError = null,
-                        remoteCreateMayHaveSucceeded = false
-                    )
+                val merge = dao.applyCreateSuccess(
+                    issueId = sent.id,
+                    sentTitle = sent.title,
+                    sentDescription = sent.description,
+                    sentPriority = sent.priority.name,
+                    sentStatus = sent.status.name,
+                    sentUpdatedAt = sent.updatedAt,
+                    remoteId = creation.remoteId
                 )
+                if (merge == MergeResult.CHANGED_LOCALLY || merge == MergeResult.DELETED_LOCALLY) {
+                    requestSync()
+                }
                 null
             }
             is CreateResult.Uncertain -> {
-                dao.updateIssue(
-                    issue.copy(
-                        syncState = SyncState.PENDING_UPDATE,
-                        syncAttempts = issue.syncAttempts + 1,
-                        lastSyncError = creation.error,
-                        remoteCreateMayHaveSucceeded = true
-                    )
+                dao.updateSyncMetadata(
+                    sent.id, sent.syncAttempts + 1, creation.error, true
                 )
                 errors.add(creation.error ?: "Recreation outcome is uncertain for '${issue.title}'.")
                 ErrorCategory.UNCERTAIN
@@ -610,16 +552,9 @@ class IssueRepository private constructor(
                 val attempts = if (creation.category == ErrorCategory.PERMANENT) {
                     MAX_ATTEMPTS_PER_ISSUE
                 } else {
-                    issue.syncAttempts + 1
+                    sent.syncAttempts + 1
                 }
-                dao.updateIssue(
-                    issue.copy(
-                        syncState = SyncState.PENDING_UPDATE,
-                        syncAttempts = attempts,
-                        lastSyncError = creation.error,
-                        remoteCreateMayHaveSucceeded = true
-                    )
-                )
+                dao.updateSyncMetadata(sent.id, attempts, creation.error, true)
                 errors.add(creation.error ?: "Recreation failed for '${issue.title}'.")
                 creation.category
             }
@@ -688,13 +623,7 @@ class IssueRepository private constructor(
         } else {
             issue.syncAttempts + 1
         }
-        dao.updateIssue(
-            issue.copy(
-                syncState = SyncState.PENDING_DELETE,
-                syncAttempts = attempts,
-                lastSyncError = error
-            )
-        )
+        dao.recordDeleteFailure(issue.id, attempts, error)
         errors.add(error ?: "Unable to delete remote record for '${issue.title}'.")
     }
 
@@ -841,17 +770,22 @@ class IssueRepository private constructor(
     }
 
     /**
-     * Compares the recovered remote content with the latest local issue.
-     *
-     * A recovered object may hold older content, so a mismatch keeps the issue pending for an
-     * update with the latest local values.
+     * Applies a recovered remote object through the transactional DAO merge so the comparison and
+     * the write both use the latest Room record. A PENDING_DELETE record keeps its state while the
+     * recovered remoteId remains available for the pending deletion.
      */
-    private fun remoteContentMatches(remote: RemoteIssue, local: IssueEntity): Boolean {
-        val data = remote.data ?: return false
-        return (remote.name.orEmpty()) == local.title &&
-            (RemoteIssueParser.description(data).orEmpty()) == local.description &&
-            RemoteIssueParser.priority(data) == local.priority &&
-            RemoteIssueParser.status(data) == local.status
+    private suspend fun applyRecovered(issueId: Long, recovered: Recovery) {
+        val remote = recovered.foundRemote ?: return
+        val remoteId = recovered.remoteId ?: return
+        val data = remote.data
+        dao.applyRecoveredRemote(
+            issueId = issueId,
+            remoteId = remoteId,
+            remoteTitle = remote.name.orEmpty(),
+            remoteDescription = RemoteIssueParser.description(data).orEmpty(),
+            remotePriority = RemoteIssueParser.priority(data)?.name.orEmpty(),
+            remoteStatus = RemoteIssueParser.status(data)?.name.orEmpty()
+        )
     }
 
     // ------------------------------------------------------------------
@@ -910,17 +844,18 @@ class IssueRepository private constructor(
                 }
                 local.syncState == SyncState.SYNCED -> {
                     val remoteUpdatedAt = RemoteIssueParser.updatedAt(data) ?: local.updatedAt
-                    if (remoteUpdatedAt > local.updatedAt) {
-                        dao.updateIssue(
-                            local.copy(
-                                title = remote.name ?: local.title,
-                                description = RemoteIssueParser.description(data) ?: local.description,
-                                priority = RemoteIssueParser.priority(data) ?: local.priority,
-                                status = RemoteIssueParser.status(data) ?: local.status,
-                                updatedAt = remoteUpdatedAt
-                            )
-                        )
-                    }
+                    // Transactional check: skip if the record was edited or became pending during pull.
+                    dao.applyRemoteUpdateIfSynced(
+                        issueId = local.id,
+                        observedUpdatedAt = local.updatedAt,
+                        remoteTitle = remote.name ?: local.title,
+                        remoteDescription = RemoteIssueParser.description(data) ?: local.description,
+                        remotePriority = RemoteIssueParser.priority(data)?.name
+                            ?: local.priority.name,
+                        remoteStatus = RemoteIssueParser.status(data)?.name
+                            ?: local.status.name,
+                        remoteUpdatedAt = remoteUpdatedAt
+                    )
                 }
                 else -> {
                     // Pending local records always win.
@@ -933,7 +868,8 @@ class IssueRepository private constructor(
         for (local in dao.getAllSyncedIssues()) {
             val remoteId = local.remoteId ?: continue
             if (remoteId !in remoteIds) {
-                dao.deleteIssueById(local.id)
+                // Only delete while it is still the same synced record with the same remote id.
+                dao.deleteSyncedIfUnchanged(local.id, remoteId)
             }
         }
 

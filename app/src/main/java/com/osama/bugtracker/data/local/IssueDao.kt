@@ -12,8 +12,35 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
+
+/**
+ * Result of merging a network outcome into the current Room record.
+ */
+enum class MergeResult {
+    APPLIED,
+    CHANGED_LOCALLY,
+    DELETED_LOCALLY,
+    NOT_FOUND
+}
+
+/**
+ * Compares a local record with the exact user-authored content sent in a request.
+ */
+private fun contentMatches(
+    current: IssueEntity,
+    title: String,
+    description: String,
+    priority: String,
+    status: String,
+    updatedAt: Long
+): Boolean = current.title == title &&
+    current.description == description &&
+    current.priority.name == priority &&
+    current.status.name == status &&
+    current.updatedAt == updatedAt
 
 /**
  * Data access operations for the [IssueEntity] table.
@@ -142,4 +169,202 @@ interface IssueDao {
      */
     @Query("DELETE FROM issues WHERE id = :issueId")
     suspend fun deleteIssueById(issueId: Long): Int
+
+    /**
+     * Marks an uncertain create attempt without touching user-authored content.
+     */
+    @Query(
+        "UPDATE issues SET remoteCreateMayHaveSucceeded = 1, syncAttempts = :attempts, " +
+            "lastSyncError = NULL WHERE id = :issueId"
+    )
+    suspend fun markCreateAttempt(issueId: Long, attempts: Int)
+
+    /**
+     * Merges sync metadata only. Never restores stale user-authored fields or sync state.
+     *
+     * A null [marker] leaves remoteCreateMayHaveSucceeded unchanged.
+     */
+    @Query(
+        "UPDATE issues SET syncAttempts = :attempts, lastSyncError = :error, " +
+            "remoteCreateMayHaveSucceeded = COALESCE(:marker, remoteCreateMayHaveSucceeded) " +
+            "WHERE id = :issueId"
+    )
+    suspend fun updateSyncMetadata(
+        issueId: Long,
+        attempts: Int,
+        error: String?,
+        marker: Boolean?
+    )
+
+    /**
+     * Records a failed deletion without touching title, description, priority, status or timestamps.
+     */
+    @Query(
+        "UPDATE issues SET syncAttempts = :attempts, lastSyncError = :error, " +
+            "syncState = 'PENDING_DELETE' WHERE id = :issueId"
+    )
+    suspend fun recordDeleteFailure(issueId: Long, attempts: Int, error: String?)
+
+    /**
+     * Moves a pending update to PENDING_CREATE for recreation, unless the user deleted it.
+     */
+    @Query(
+        "UPDATE issues SET syncState = 'PENDING_CREATE', syncAttempts = 0, " +
+            "lastSyncError = NULL, remoteCreateMayHaveSucceeded = 1 " +
+            "WHERE id = :issueId AND syncState != 'PENDING_DELETE'"
+    )
+    suspend fun markForRecreation(issueId: Long): Int
+
+    /**
+     * Applies a confirmed POST result to the current record atomically.
+     *
+     * The content sent in the request is compared with the current record inside the transaction,
+     * so a user edit during the HTTP call is never overwritten.
+     */
+    @Transaction
+    suspend fun applyCreateSuccess(
+        issueId: Long,
+        sentTitle: String,
+        sentDescription: String,
+        sentPriority: String,
+        sentStatus: String,
+        sentUpdatedAt: Long,
+        remoteId: String
+    ): MergeResult {
+        val current = getIssue(issueId) ?: return MergeResult.NOT_FOUND
+        val unchanged = contentMatches(
+            current, sentTitle, sentDescription, sentPriority, sentStatus, sentUpdatedAt
+        )
+        if (current.syncState == SyncState.PENDING_DELETE) {
+            updateIssue(
+                current.copy(
+                    remoteId = remoteId,
+                    syncAttempts = 0,
+                    lastSyncError = null,
+                    remoteCreateMayHaveSucceeded = false
+                )
+            )
+            return MergeResult.DELETED_LOCALLY
+        }
+        val state = if (unchanged && current.syncState == SyncState.PENDING_CREATE) {
+            SyncState.SYNCED
+        } else {
+            SyncState.PENDING_UPDATE
+        }
+        updateIssue(
+            current.copy(
+                remoteId = remoteId,
+                syncState = state,
+                syncAttempts = 0,
+                lastSyncError = null,
+                remoteCreateMayHaveSucceeded = false
+            )
+        )
+        return if (state == SyncState.SYNCED) MergeResult.APPLIED else MergeResult.CHANGED_LOCALLY
+    }
+
+    /**
+     * Applies a confirmed PUT result to the current record atomically.
+     */
+    @Transaction
+    suspend fun applyUpdateSuccess(
+        issueId: Long,
+        sentTitle: String,
+        sentDescription: String,
+        sentPriority: String,
+        sentStatus: String,
+        sentUpdatedAt: Long
+    ): MergeResult {
+        val current = getIssue(issueId) ?: return MergeResult.NOT_FOUND
+        if (current.syncState == SyncState.PENDING_DELETE) return MergeResult.DELETED_LOCALLY
+        val unchanged = contentMatches(
+            current, sentTitle, sentDescription, sentPriority, sentStatus, sentUpdatedAt
+        )
+        if (unchanged && current.syncState == SyncState.PENDING_UPDATE) {
+            updateIssue(current.copy(syncState = SyncState.SYNCED, syncAttempts = 0, lastSyncError = null))
+            return MergeResult.APPLIED
+        }
+        // Newer content or a different pending state: keep it and schedule another upload.
+        updateIssue(current.copy(syncAttempts = 0, lastSyncError = null))
+        return MergeResult.CHANGED_LOCALLY
+    }
+
+    /**
+     * Applies a recovered remote object to the latest local record atomically.
+     *
+     * The remote content is compared with the current record, not with a stale snapshot.
+     */
+    @Transaction
+    suspend fun applyRecoveredRemote(
+        issueId: Long,
+        remoteId: String,
+        remoteTitle: String,
+        remoteDescription: String,
+        remotePriority: String,
+        remoteStatus: String
+    ): MergeResult {
+        val current = getIssue(issueId) ?: return MergeResult.NOT_FOUND
+        // Empty remote fields mean "not provided"; they must not force a false mismatch.
+        val matches = (remoteTitle.isEmpty() || current.title == remoteTitle) &&
+            (remoteDescription.isEmpty() || current.description == remoteDescription) &&
+            (remotePriority.isEmpty() || current.priority.name == remotePriority) &&
+            (remoteStatus.isEmpty() || current.status.name == remoteStatus)
+        val state = when {
+            current.syncState == SyncState.PENDING_DELETE -> SyncState.PENDING_DELETE
+            matches -> SyncState.SYNCED
+            else -> SyncState.PENDING_UPDATE
+        }
+        updateIssue(
+            current.copy(
+                remoteId = remoteId,
+                syncState = state,
+                syncAttempts = 0,
+                lastSyncError = null,
+                remoteCreateMayHaveSucceeded = false
+            )
+        )
+        return when {
+            state == SyncState.PENDING_DELETE -> MergeResult.DELETED_LOCALLY
+            matches -> MergeResult.APPLIED
+            else -> MergeResult.CHANGED_LOCALLY
+        }
+    }
+
+    /**
+     * Applies a remote update only when the record is still synced and unedited since the snapshot.
+     */
+    @Transaction
+    suspend fun applyRemoteUpdateIfSynced(
+        issueId: Long,
+        observedUpdatedAt: Long,
+        remoteTitle: String,
+        remoteDescription: String,
+        remotePriority: String,
+        remoteStatus: String,
+        remoteUpdatedAt: Long
+    ): Boolean {
+        val current = getIssue(issueId) ?: return false
+        if (current.syncState != SyncState.SYNCED) return false
+        if (current.updatedAt != observedUpdatedAt) return false
+        if (remoteUpdatedAt <= current.updatedAt) return false
+        updateIssue(
+            current.copy(
+                title = remoteTitle,
+                description = remoteDescription,
+                priority = IssuePriority.valueOf(remotePriority),
+                status = IssueStatus.valueOf(remoteStatus),
+                updatedAt = remoteUpdatedAt
+            )
+        )
+        return true
+    }
+
+    /**
+     * Deletes a locally synced issue only if it is still synced with the expected remote id.
+     */
+    @Query(
+        "DELETE FROM issues WHERE id = :issueId AND syncState = 'SYNCED' " +
+            "AND remoteId = :remoteId"
+    )
+    suspend fun deleteSyncedIfUnchanged(issueId: Long, remoteId: String): Int
 }
